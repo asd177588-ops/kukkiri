@@ -633,6 +633,22 @@ def _nothing_to_restore(result: CmdResult) -> bool:
     return "nothing to restore" in text or "nothing to remaster" in text
 
 
+def _give_up(config: Config, state: dict, rel: str, size: int, detail: str) -> None:
+    """Stop retrying one video, forget it in the queue, and delete the local copy."""
+    state["failed"].pop(rel, None)
+    state["done"][rel] = {
+        "size": size,
+        "output": "",
+        "uploaded": True,
+        "upload_attempts": 0,
+        "skipped": True,
+    }
+    save_state(config.state_path, state)
+    remove_local_source(config, rel, size)
+    remove_local_output(config, output_rel(rel))
+    log(f"skipped {rel} after {config.max_attempts} failures: {detail[:200]}")
+
+
 def _record_failure(state: dict, rel: str, size: int) -> None:
     entry = state["failed"].get(rel)
     if not isinstance(entry, dict) or entry.get("size") != size:
@@ -710,6 +726,8 @@ def _restore(config: Config, runner, state: dict, job: Job) -> bool:
         attempts = state["failed"][job.rel]["attempts"]
         detail = _failure_detail(result)
         log(f"restore failed {job.rel} attempts={attempts}: {detail}")
+        if attempts >= config.max_attempts:
+            _give_up(config, state, job.rel, job.size, detail)
         return False
     state["failed"].pop(job.rel, None)
     state["done"][job.rel] = {
@@ -782,7 +800,7 @@ def parse_args(argv: list[str] | None = None) -> Config:
     parser.add_argument("--model", default=os.environ.get("KUKKIRI_MODEL", "kiyo-v4"))
     parser.add_argument("--weights", default=os.environ.get("KUKKIRI_WEIGHTS", ""), help="Kukkiri weights directory")
     parser.add_argument("--poll", type=float, default=float(os.environ.get("POLL_SECONDS", "10")))
-    parser.add_argument("--max-attempts", type=int, default=2)
+    parser.add_argument("--max-attempts", type=int, default=3, help="Skip a video after this many restore failures")
     parser.add_argument("--max-cycles", type=int, default=None, help="Stop after this many idle polls (tests)")
     parser.add_argument("--rclone", default=os.environ.get("RCLONE_BIN", "rclone"))
     args = parser.parse_args(argv)

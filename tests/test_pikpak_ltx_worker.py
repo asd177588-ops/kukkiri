@@ -176,15 +176,18 @@ class WorkerTest(unittest.TestCase):
 
     def test_retries_restore_then_stops(self):
         fake = FakeRclone({"clip.mp4": b"video-bytes"}, fail_restore=5)
-        config = self.config()
+        config = self.config(max_attempts=3)
         worker.run(config, fake, self.sleeps.append)
-        self.assertEqual(len(fake.restore_calls), 2)
+        self.assertEqual(len(fake.restore_calls), 3)
         self.assertEqual(fake.uploads, [])
         self.assertFalse((self.root / "output" / "clip_restored.mp4").exists())
         state = json.loads(config.state_path.read_text(encoding="utf-8"))
-        self.assertEqual(state["failed"]["clip.mp4"]["attempts"], 2)
-        self.assertNotIn("clip.mp4", state["done"])
-        self.assertTrue((config.local_input / "clip.mp4").is_file())
+        self.assertNotIn("clip.mp4", state["failed"])
+        self.assertTrue(state["done"]["clip.mp4"]["skipped"])
+        self.assertFalse((config.local_input / "clip.mp4").exists())
+        again = FakeRclone({"clip.mp4": b"video-bytes"}, fail_restore=5)
+        self.assertEqual(worker.run(config, again, self.sleeps.append), 0)
+        self.assertEqual(again.restore_calls, [])
 
     def test_upload_failure_retries_without_another_restore(self):
         fake = FakeRclone({"clip.mp4": b"video-bytes"}, fail_uploads=1)
