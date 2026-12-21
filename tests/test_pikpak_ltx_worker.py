@@ -15,12 +15,13 @@ import pikpak_ltx_worker as worker
 
 
 class FakeRclone:
-    def __init__(self, remote, fail_restore=0, fail_uploads=0, truncate=None, fail_copy=0):
+    def __init__(self, remote, fail_restore=0, fail_uploads=0, truncate=None, fail_copy=0, skip_restore=False):
         self.remote = dict(remote)
         self.fail_restore = fail_restore
         self.fail_uploads = fail_uploads
         self.truncate = set(truncate or ())
         self.fail_copy = fail_copy
+        self.skip_restore = skip_restore
         self.restore_calls = []
         self.uploads = []
         self.envs = []
@@ -95,6 +96,8 @@ class FakeRclone:
             self.fail_restore -= 1
             out.write_bytes(b"partial")
             return worker.CmdResult(1, "", "restore failed")
+        if getattr(self, "skip_restore", False):
+            return worker.CmdResult(1, "", "skipped: nothing to restore (nothing to remaster)")
         out.write_bytes(b"restored-video")
         return worker.CmdResult(0)
 
@@ -262,6 +265,19 @@ class WorkerTest(unittest.TestCase):
         result = worker.subprocess_runner([str(script), "lsjson", "pikpak:queue"], stall_s=0.3)
         self.assertEqual(result.returncode, 124)
         self.assertIn("stalled", result.stderr)
+
+    def test_nothing_to_restore_is_forgotten_and_deleted(self):
+        fake = FakeRclone({"clip.mp4": b"video-bytes"}, skip_restore=True)
+        config = self.config(max_cycles=1)
+        self.assertEqual(worker.run(config, fake, self.sleeps.append), 0)
+        state = json.loads(config.state_path.read_text(encoding="utf-8"))
+        self.assertTrue(state["done"]["clip.mp4"]["skipped"])
+        self.assertNotIn("clip.mp4", state["failed"])
+        self.assertFalse((config.local_input / "clip.mp4").exists())
+        again = FakeRclone({"clip.mp4": b"video-bytes"}, skip_restore=True)
+        self.assertEqual(worker.run(config, again, self.sleeps.append), 0)
+        self.assertEqual(again.restore_calls, [])
+        self.assertFalse((config.local_input / "clip.mp4").exists())
 
     def test_idle_poll_sleeps_only_when_empty(self):
         fake = FakeRclone({})

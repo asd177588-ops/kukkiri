@@ -628,6 +628,11 @@ def _failure_detail(result: CmdResult) -> str:
     return text[-300:]
 
 
+def _nothing_to_restore(result: CmdResult) -> bool:
+    text = f"{result.stderr or ''}\n{result.stdout or ''}".lower()
+    return "nothing to restore" in text or "nothing to remaster" in text
+
+
 def _record_failure(state: dict, rel: str, size: int) -> None:
     entry = state["failed"].get(rel)
     if not isinstance(entry, dict) or entry.get("size") != size:
@@ -682,6 +687,21 @@ def _restore(config: Config, runner, state: dict, job: Job) -> bool:
         cmd.extend(["--weights", config.weights])
     log(f"restore {job.rel} model={config.model}")
     result = runner(cmd)
+    if _nothing_to_restore(result):
+        if out.exists():
+            out.unlink()
+        state["failed"].pop(job.rel, None)
+        state["done"][job.rel] = {
+            "size": job.size,
+            "output": "",
+            "uploaded": True,
+            "upload_attempts": 0,
+            "skipped": True,
+        }
+        save_state(config.state_path, state)
+        remove_local_source(config, job.rel, job.size)
+        log(f"skipped {job.rel}: nothing to restore")
+        return True
     if result.returncode != 0 or not out.is_file() or out.stat().st_size <= 0:
         if out.exists():
             out.unlink()
