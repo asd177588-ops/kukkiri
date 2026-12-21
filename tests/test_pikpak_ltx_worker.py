@@ -151,9 +151,11 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(again.uploads, [])
         copy = next(cmd for cmd in again.commands if cmd[1] == "copy")
         self.assertIn("--filter-from", copy)
+        self.assertNotIn("--include", copy)
         rules = Path(copy[copy.index("--filter-from") + 1]).read_text(encoding="utf-8")
-        self.assertIn("- /clip.mp4", rules)
+        self.assertLess(rules.index("- /clip.mp4"), rules.index("+ *.mp4"))
         self.assertIn("- /nested/clip.mkv", rules)
+        self.assertTrue(rules.endswith("- *\n"))
         self.assertFalse((config.local_input / "clip.mp4").exists())
 
     def test_skips_partial_download_and_unsafe_path(self):
@@ -234,6 +236,7 @@ class WorkerTest(unittest.TestCase):
         self.assertIn("- /clip.mp4", rules)
         self.assertIn("- /weird\\[name\\].mp4", rules)
         self.assertNotIn("new.mp4", rules)
+        self.assertNotIn("--include", copy)
 
     def test_idle_poll_sleeps_only_when_empty(self):
         fake = FakeRclone({})

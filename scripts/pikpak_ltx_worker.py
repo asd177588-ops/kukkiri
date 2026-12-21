@@ -146,9 +146,21 @@ def exclude_filter_path(config: Config) -> Path:
 
 
 def write_exclude_filter(path: Path, rels: list[str]) -> None:
+    """Write rclone rules. Excludes come first because the first match wins."""
     lines = [f"- {rclone_exclude_pattern(rel)}" for rel in sorted(rels)]
+    lines.extend(f"+ {pattern}" for pattern in INCLUDE_GLOBS)
+    lines.append("- *")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def command_failure(result: CmdResult, fallback: str) -> str:
+    raw = f"{result.stderr or ''}\n{result.stdout or ''}".replace("\r", "\n")
+    lines = [" ".join(line.split()) for line in raw.splitlines() if line.strip()]
+    errors = [line for line in lines if any(word in line.lower() for word in ("error", "failed", "fatal"))]
+    picked = errors[-3:] or lines[-3:]
+    detail = " | ".join(picked) if picked else fallback
+    return f"exit {result.returncode}: {detail}"[:500]
 
 
 def remove_local_source(config: Config, rel: str, size: int) -> None:
@@ -498,8 +510,7 @@ def sync_remote(config: Config, runner, state: dict) -> dict[str, int]:
     config.local_input.mkdir(parents=True, exist_ok=True)
     listed = runner([config.rclone, "lsjson", spec, "--recursive", "--files-only"])
     if listed.returncode != 0:
-        detail = (listed.stderr or listed.stdout or "rclone lsjson failed").strip()
-        raise RuntimeError(detail[:500])
+        raise RuntimeError(command_failure(listed, "rclone lsjson failed"))
     manifest = _manifest_from_lsjson(listed.stdout)
     skip = [rel for rel, size in manifest.items() if history_entry(state, rel, size)]
     copy_cmd = [
@@ -528,13 +539,15 @@ def sync_remote(config: Config, runner, state: dict) -> dict[str, int]:
     if skip:
         filter_path = exclude_filter_path(config)
         write_exclude_filter(filter_path, skip)
+        # Do not also pass --include. Rclone checks those flags first, which
+        # would download files this filter is meant to skip.
         copy_cmd.extend(["--filter-from", str(filter_path)])
-    for pattern in INCLUDE_GLOBS:
-        copy_cmd.extend(["--include", pattern])
+    else:
+        for pattern in INCLUDE_GLOBS:
+            copy_cmd.extend(["--include", pattern])
     copied = runner(copy_cmd)
     if copied.returncode != 0:
-        detail = (copied.stderr or copied.stdout or "rclone copy failed").strip()
-        raise RuntimeError(detail[:500])
+        raise RuntimeError(command_failure(copied, "rclone copy failed"))
     for rel in skip:
         remove_local_source(config, rel, manifest[rel])
     return manifest
