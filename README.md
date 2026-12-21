@@ -189,17 +189,17 @@ see `CONTRIBUTING.md`.
 
 ## Personal setup
 
-This fork's PikPak queue runs on one worker. The model is `kiyo-ltx-v1.2`. One video fills the RTX 5090, so do not start a second worker. The weights are already in `~/.cache/kukkiri/weights` on this machine.
+This fork's PikPak queue runs on one worker. The model is `kiyo-ltx-v1.2`. One video fills the RTX 5090, so do not start a second worker. The weights are already in `~/.cache/kukkiri/weights` on this machine. Rebuilding the machine (rclone login, venv, weights, history) is in [docs/personal-setup.md](docs/personal-setup.md).
 
 ```bash
 cd /workspace/kukkiri
 python3 scripts/pikpak_ltx_worker.py \
   --source /LTX/queue --dest /LTX \
-  --kukkiri /root/kukkiri/.venv/bin/kukkiri \
+  --kukkiri /workspace/kukkiri/.venv/bin/kukkiri \
   --model kiyo-ltx-v1.2
 ```
 
-If `/root/kukkiri/.venv/bin/kukkiri` is missing, the worker uses this checkout's `.venv/bin/kukkiri`.
+If that binary is missing, the worker looks for `.venv/bin/kukkiri` in this checkout. There is no separate install at `/root/kukkiri`.
 
 - `/root/work/state.json` is the queue history. Files listed there are not downloaded again.
 - After a restored file is uploaded, the local source and the local result are deleted. A file with no mosaic, or one that fails restore 3 times, is recorded and deleted too, so it is not downloaded again.
