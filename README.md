@@ -205,5 +205,5 @@ If that binary is missing, the worker looks for `.venv/bin/kukkiri` in this chec
 - The worker keeps at most 3 videos from the queue on disk. The rest stay on PikPak until a local slot is free. A file that is mid-restore is one of those three.
 - After a restored file is uploaded, the local source and the local result are deleted. A file with no mosaic, or one that fails restore 3 times, is recorded and deleted too, so it is not downloaded again.
 - The log shows download progress and restore progress (`preparing`, `remaster`, `remux`). `remaster: 2.2%` means 2.2% of the frames have been written.
-- A failed or stalled rclone command is logged and the worker goes on to the next poll. Files already downloaded are still restored.
+- A failed or stalled rclone command is logged and the worker goes on to the next poll. Files already downloaded are still restored. Uploads send progress every 10 seconds. A quiet upload is stopped after 15 minutes, not 45 seconds. If PikPak already has the same file, the local copy is deleted instead of uploaded again.
 - Push working changes on this fork to `origin` `main` (`asd177588-ops/kukkiri`).

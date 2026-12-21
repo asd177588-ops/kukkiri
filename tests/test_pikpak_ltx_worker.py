@@ -25,6 +25,8 @@ class FakeRclone:
         self.restore_calls = []
         self.uploads = []
         self.state_uploads = []
+        self.dest_files = {}
+        self.deleted = []
         self.envs = []
         self.commands = []
 
@@ -100,6 +102,14 @@ class FakeRclone:
                 if not target.exists() or target.stat().st_size != len(payload):
                     target.write_bytes(payload)
             return worker.CmdResult(0)
+        if op == "lsjson" and cmd[2] in self.dest_files:
+            size = self.dest_files[cmd[2]]
+            name = cmd[2].split("/")[-1]
+            return worker.CmdResult(0, json.dumps([{"Path": name, "Name": name, "Size": size, "IsDir": False}]))
+        if op == "deletefile":
+            self.deleted.append(cmd[2])
+            self.dest_files.pop(cmd[2], None)
+            return worker.CmdResult(0)
         if op == "lsjson":
             items = [
                 {"Path": rel, "Name": Path(rel).name, "Size": len(data), "IsDir": False}
@@ -113,7 +123,11 @@ class FakeRclone:
                 return worker.CmdResult(0)
             if self.fail_uploads > 0:
                 self.fail_uploads -= 1
-                return worker.CmdResult(1, "", "upload failed")
+                message = getattr(self, "upload_error", "") or "upload failed"
+                if "name mismatch" in message:
+                    self.dest_files[dest] = Path(cmd[2]).stat().st_size
+                return worker.CmdResult(1, "", message)
+            self.dest_files[dest] = Path(cmd[2]).stat().st_size
             self.uploads.append((cmd[2], cmd[3]))
             return worker.CmdResult(0)
         return worker.CmdResult(1, "", f"unknown rclone op {op}")
@@ -220,6 +234,53 @@ class WorkerTest(unittest.TestCase):
         again = FakeRclone({"clip.mp4": b"video-bytes"}, fail_restore=5)
         self.assertEqual(worker.run(config, again, self.sleeps.append), 0)
         self.assertEqual(again.restore_calls, [])
+
+    def test_upload_skips_when_dest_already_has_the_same_size(self):
+        config = self.config()
+        source = config.local_input / "clip.mp4"
+        output = config.local_output / "clip_restored.mp4"
+        source.parent.mkdir(parents=True)
+        output.parent.mkdir(parents=True)
+        source.write_bytes(b"video-bytes")
+        output.write_bytes(b"restored-video")
+        config.state_path.write_text(json.dumps({
+            "done": {"clip.mp4": {"size": source.stat().st_size, "output": "clip_restored.mp4",
+                                  "uploaded": False, "upload_attempts": 0}},
+            "failed": {},
+        }), encoding="utf-8")
+        fake = FakeRclone({"clip.mp4": b"video-bytes"})
+        fake.dest_files["pikpak:done/clip_restored.mp4"] = output.stat().st_size
+        self.assertEqual(worker.run(config, fake, self.sleeps.append), 0)
+        self.assertEqual(fake.uploads, [])
+        self.assertFalse(output.exists())
+        state = json.loads(config.state_path.read_text(encoding="utf-8"))
+        self.assertTrue(state["done"]["clip.mp4"]["uploaded"])
+
+    def test_name_mismatch_keeps_the_complete_remote_file(self):
+        config = self.config()
+        source = config.local_input / "clip.mp4"
+        output = config.local_output / "clip_restored.mp4"
+        source.parent.mkdir(parents=True)
+        output.parent.mkdir(parents=True)
+        source.write_bytes(b"video-bytes")
+        output.write_bytes(b"restored-video")
+        config.state_path.write_text(json.dumps({
+            "done": {"clip.mp4": {"size": source.stat().st_size, "output": "clip_restored.mp4",
+                                  "uploaded": False, "upload_attempts": 0}},
+            "failed": {},
+        }), encoding="utf-8")
+        fake = FakeRclone({"clip.mp4": b"video-bytes"})
+        fake.fail_uploads = 1
+        fake.upload_error = (
+            'ERROR : clip_restored.mp4: Failed to copy: uploaded file name mismatch: '
+            'expected "clip_restored.mp4", got "clip_restored(1).mp4"'
+        )
+        self.assertEqual(worker.run(config, fake, self.sleeps.append), 0)
+        self.assertEqual(fake.uploads, [])
+        self.assertIn("pikpak:done/clip_restored(1).mp4", fake.deleted)
+        self.assertFalse(output.exists())
+        state = json.loads(config.state_path.read_text(encoding="utf-8"))
+        self.assertTrue(state["done"]["clip.mp4"]["uploaded"])
 
     def test_upload_failure_retries_without_another_restore(self):
         fake = FakeRclone({"clip.mp4": b"video-bytes"}, fail_uploads=1)

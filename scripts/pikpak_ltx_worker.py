@@ -66,6 +66,11 @@ RCLONE_FAILFAST = (
     "15s",
 )
 RCLONE_STALL_S = 45.0
+# copyto prints nothing until --stats is set, so a large upload used to be killed at 45s.
+RCLONE_UPLOAD_STALL_S = 15 * 60
+_NAME_MISMATCH_RE = re.compile(
+    r'uploaded file name mismatch: expected "(?P<expected>[^"]+)", got "(?P<got>[^"]+)"'
+)
 LOCAL_PENDING_LIMIT = 3
 
 
@@ -448,7 +453,7 @@ class _ProgressEcho:
         self._logged_latest = True
 
 
-def normalize_rclone_line(segment: str) -> str | None:
+def normalize_rclone_line(segment: str, label: str = "download") -> str | None:
     """Turn one rclone stats line into ``download: 12.0%, 10 MiB / 100 MiB``."""
     text = " ".join(_ANSI_RE.sub("", segment).split())
     if not text:
@@ -458,7 +463,7 @@ def normalize_rclone_line(segment: str) -> str | None:
         if "ERROR" in text or text.startswith("Failed"):
             return text
         return None
-    line = f"download: {float(match.group('pct')):.1f}%, {match.group('done')} / {match.group('total')}"
+    line = f"{label}: {float(match.group('pct')):.1f}%, {match.group('done')} / {match.group('total')}"
     speed = (match.group("speed") or "").strip()
     if speed and speed != "-":
         line += f", {speed}"
@@ -469,10 +474,11 @@ def normalize_rclone_line(segment: str) -> str | None:
 
 
 class _RcloneStats:
-    """Keep rclone's one-line stats and forward them as download progress."""
+    """Keep rclone's one-line stats and forward them as transfer progress."""
 
-    def __init__(self, echo: _ProgressEcho) -> None:
+    def __init__(self, echo: _ProgressEcho, label: str = "download") -> None:
         self._echo = echo
+        self._label = label
         self._pending = ""
 
     def feed(self, chunk: str) -> None:
@@ -496,14 +502,14 @@ class _RcloneStats:
         self._echo.finish()
 
     def _hold_stats(self) -> None:
-        line = normalize_rclone_line(self._pending)
-        if line is None or not line.startswith("download:"):
+        line = normalize_rclone_line(self._pending, self._label)
+        if line is None or not line.startswith(f"{self._label}:"):
             return
         self._pending = ""
         self._echo.feed("\r" + line)
 
     def _forward(self, segment: str) -> None:
-        line = normalize_rclone_line(segment)
+        line = normalize_rclone_line(segment, self._label)
         if line:
             self._echo.feed(line + "\n")
 
@@ -537,15 +543,22 @@ def _stream_echo(cmd: list[str]) -> _ProgressEcho | _RcloneStats | None:
         return None
     if cmd[1] == "restore":
         return _ProgressEcho(log)
-    if Path(cmd[0]).name == "rclone" and cmd[1] == "copy":
-        return _RcloneStats(_ProgressEcho(log))
+    if Path(cmd[0]).name == "rclone" and cmd[1] in ("copy", "copyto"):
+        label = "upload" if cmd[1] == "copyto" else "download"
+        return _RcloneStats(_ProgressEcho(log), label)
     return None
 
 
 def subprocess_runner(cmd: list[str], env: dict | None = None, cwd: str | None = None, stall_s: float | None = None) -> CmdResult:
     echo = _stream_echo(cmd)
     is_rclone = bool(cmd) and Path(cmd[0]).name == "rclone"
-    limit = RCLONE_STALL_S if stall_s is None and is_rclone else stall_s
+    is_upload = is_rclone and len(cmd) > 1 and cmd[1] == "copyto"
+    if stall_s is None and is_upload:
+        limit = RCLONE_UPLOAD_STALL_S
+    elif stall_s is None and is_rclone:
+        limit = RCLONE_STALL_S
+    else:
+        limit = stall_s
     if echo is None and limit is None:
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=cwd)
@@ -724,6 +737,63 @@ def _record_failure(state: dict, rel: str, size: int) -> None:
     state["done"].pop(rel, None)
 
 
+def remote_object_size(config: Config, runner, remote_path: str) -> int | None:
+    """Return the size of one remote file, or None when it is missing."""
+    result = runner([config.rclone, "lsjson", remote_path, *RCLONE_FAILFAST])
+    if result.returncode != 0:
+        return None
+    try:
+        items = json.loads(result.stdout or "[]")
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+        return None
+    name = remote_path.rstrip("/").split("/")[-1]
+    item = items[0]
+    if item.get("IsDir") or item.get("Name") != name:
+        return None
+    size = int(item.get("Size") or 0)
+    return size or None
+
+
+def _finish_upload(config: Config, state: dict, rel: str) -> None:
+    done = state["done"][rel]
+    done["uploaded"] = True
+    save_state(config.state_path, state)
+    log(f"uploaded {rel}")
+    reclaim_uploaded(config, state)
+
+
+def _delete_remote(config: Config, runner, remote_path: str) -> None:
+    result = runner([config.rclone, "deletefile", remote_path, *RCLONE_FAILFAST])
+    if result.returncode != 0:
+        log(f"could not delete remote {remote_path}: {command_failure(result, 'rclone deletefile failed')}")
+
+
+def _sibling_upload(config: Config, destination: str, got_name: str) -> str | None:
+    """Return the remote path of a PikPak ``name(1)`` duplicate."""
+    folder, _name = destination.rsplit("/", 1) if "/" in destination else (destination, "")
+    if not got_name or "/" in got_name or got_name == destination.rsplit("/", 1)[-1]:
+        return None
+    if ":" in folder and "/" not in folder:
+        return f"{folder}/{got_name}"
+    return f"{folder}/{got_name}"
+
+
+def _upload_landed(config: Config, runner, destination: str, local_size: int, detail: str) -> bool:
+    """True when PikPak renamed a duplicate but the expected file is already complete."""
+    match = _NAME_MISMATCH_RE.search(detail)
+    if match is None:
+        return False
+    if remote_object_size(config, runner, destination) != local_size:
+        return False
+    extra = _sibling_upload(config, destination, match.group("got"))
+    if extra is not None:
+        log(f"removing duplicate upload {match.group('got')}")
+        _delete_remote(config, runner, extra)
+    return True
+
+
 def _upload(config: Config, runner, state: dict, rel: str) -> bool:
     done = state["done"].get(rel)
     if not isinstance(done, dict):
@@ -732,19 +802,32 @@ def _upload(config: Config, runner, state: dict, rel: str) -> bool:
     if not out.is_file() or out.stat().st_size <= 0:
         return False
     destination = remote_file(config.remote, config.dest, str(done["output"]))
+    local_size = out.stat().st_size
+    existing = remote_object_size(config, runner, destination)
+    if existing == local_size:
+        log(f"already uploaded {done['output']}")
+        _finish_upload(config, state, rel)
+        return True
+    if existing is not None:
+        log(f"replace remote {done['output']} ({existing} bytes) with {local_size} bytes")
+        _delete_remote(config, runner, destination)
     log(f"upload {done['output']}")
-    result = runner([config.rclone, "copyto", str(out), destination, *RCLONE_FAILFAST])
+    result = runner([
+        config.rclone, "copyto", str(out), destination,
+        "--stats", "10s", "--stats-one-line", "--stats-log-level", "NOTICE",
+        *RCLONE_FAILFAST,
+    ])
+    detail = (result.stderr or result.stdout or "rclone copyto failed").strip()
+    if result.returncode != 0 and _upload_landed(config, runner, destination, local_size, detail):
+        _finish_upload(config, state, rel)
+        return True
     if result.returncode != 0:
         done["uploaded"] = False
         done["upload_attempts"] = int(done.get("upload_attempts") or 0) + 1
-        detail = (result.stderr or result.stdout or "rclone copyto failed").strip()
         log(f"upload failed {rel}: {detail[:300]}")
         save_state(config.state_path, state)
         return False
-    done["uploaded"] = True
-    save_state(config.state_path, state)
-    log(f"uploaded {rel}")
-    reclaim_uploaded(config, state)
+    _finish_upload(config, state, rel)
     return True
 
 
