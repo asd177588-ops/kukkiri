@@ -66,6 +66,7 @@ RCLONE_FAILFAST = (
     "15s",
 )
 RCLONE_STALL_S = 45.0
+LOCAL_PENDING_LIMIT = 3
 
 
 @dataclass
@@ -84,6 +85,7 @@ class Config:
     max_cycles: int | None
     log_level: str
     rclone: str
+    local_pending_limit: int = LOCAL_PENDING_LIMIT
 
 
 @dataclass(frozen=True)
@@ -160,14 +162,63 @@ def exclude_filter_path(config: Config) -> Path:
     return config.state_path.with_name("processed.excludes")
 
 
-def write_exclude_filter(path: Path, rels: list[str]) -> None:
-    """Write rclone rules. Excludes come first because the first match wins."""
+def write_exclude_filter(path: Path, rels: list[str], include: list[str] | None = None) -> None:
+    """Write rclone rules. The first match wins, so excludes come before includes."""
     lines = ["- /state.json"]
     lines.extend(f"- {rclone_exclude_pattern(rel)}" for rel in sorted(rels))
-    lines.extend(f"+ {pattern}" for pattern in INCLUDE_GLOBS)
+    if include is None:
+        lines.extend(f"+ {pattern}" for pattern in INCLUDE_GLOBS)
+    else:
+        lines.extend(f"+ {rclone_exclude_pattern(rel)}" for rel in include)
     lines.append("- *")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def local_video_ready(config: Config, rel: str, size: int) -> bool:
+    local = config.local_input / rel
+    return local.is_file() and local.stat().st_size == size
+
+
+def restore_in_progress(config: Config, rel: str) -> bool:
+    """True when this source still has a restore part or job directory."""
+    out = config.local_output / output_rel(rel)
+    return Path(str(out) + ".part").exists() or Path(str(out) + ".kukkiri-job").exists()
+
+
+def choose_local_pending(config: Config, manifest: dict[str, int], state: dict) -> list[str]:
+    """Up to ``local_pending_limit`` queue files that may stay on disk."""
+    pending = [
+        rel for rel in sorted(manifest)
+        if history_entry(state, rel, manifest[rel]) is None
+    ]
+    pinned = [rel for rel in pending if restore_in_progress(config, rel)]
+    chosen: list[str] = []
+    for rel in pinned + pending:
+        if rel in chosen:
+            continue
+        chosen.append(rel)
+        if len(chosen) >= config.local_pending_limit:
+            break
+    return chosen
+
+
+def release_extra_local_videos(config: Config, keep: set[str]) -> None:
+    """Delete local queue files that are past the pending limit."""
+    if not config.local_input.is_dir():
+        return
+    for path in config.local_input.rglob("*"):
+        if not path.is_file() or not is_video(path.name):
+            continue
+        rel = path.relative_to(config.local_input).as_posix()
+        if rel in keep or restore_in_progress(config, rel):
+            continue
+        try:
+            path.unlink()
+        except OSError as exc:
+            log(f"could not remove local source {rel}: {exc}")
+            continue
+        log(f"removed local source {rel}")
 
 
 def command_failure(result: CmdResult, fallback: str) -> str:
@@ -569,6 +620,20 @@ def sync_remote(config: Config, runner, state: dict) -> dict[str, int]:
         return {}
     manifest = _manifest_from_lsjson(listed.stdout)
     skip = [rel for rel, size in manifest.items() if history_entry(state, rel, size)]
+    keep = choose_local_pending(config, manifest, state)
+    release_extra_local_videos(config, set(keep))
+    needed = [rel for rel in keep if not local_video_ready(config, rel, manifest[rel])]
+    for rel in skip:
+        remove_local_source(config, rel, manifest[rel])
+    if not needed:
+        log(f"local queue {sum(1 for rel in keep if local_video_ready(config, rel, manifest[rel]))}/{config.local_pending_limit}, nothing to download")
+        return manifest
+    total = sum(manifest[rel] for rel in needed)
+    log(f"download {len(needed)} file(s), {total / 1e6:.0f} MB (local limit {config.local_pending_limit})")
+    filter_path = exclude_filter_path(config)
+    # Include only the files that fit. Excludes stay first so finished files
+    # cannot match a later include. Do not also pass --include.
+    write_exclude_filter(filter_path, skip, include=needed)
     copy_cmd = [
         config.rclone,
         "copy",
@@ -577,7 +642,9 @@ def sync_remote(config: Config, runner, state: dict) -> dict[str, int]:
         "--ignore-case",
         "--size-only",
         "--transfers",
-        "4",
+        "1",
+        "--filter-from",
+        str(filter_path),
         *RCLONE_FAILFAST,
         "--stats",
         "10s",
@@ -585,24 +652,9 @@ def sync_remote(config: Config, runner, state: dict) -> dict[str, int]:
         "--stats-log-level",
         "NOTICE",
     ]
-    fresh = [(rel, size) for rel, size in manifest.items() if rel not in set(skip)]
-    if fresh:
-        total = sum(size for _rel, size in fresh)
-        log(f"download {len(fresh)} file(s), {total / 1e6:.0f} MB")
-    if skip:
-        filter_path = exclude_filter_path(config)
-        write_exclude_filter(filter_path, skip)
-        # Do not also pass --include. Rclone checks those flags first, which
-        # would download files this filter is meant to skip.
-        copy_cmd.extend(["--filter-from", str(filter_path)])
-    else:
-        for pattern in INCLUDE_GLOBS:
-            copy_cmd.extend(["--include", pattern])
     copied = runner(copy_cmd)
     if copied.returncode != 0:
         log(f"rclone copy failed: {command_failure(copied, 'rclone copy failed')}")
-    for rel in skip:
-        remove_local_source(config, rel, manifest[rel])
     return manifest
 
 
@@ -841,6 +893,7 @@ def parse_args(argv: list[str] | None = None) -> Config:
         max_cycles=args.max_cycles,
         log_level="info",
         rclone=args.rclone,
+        local_pending_limit=LOCAL_PENDING_LIMIT,
     )
 
 

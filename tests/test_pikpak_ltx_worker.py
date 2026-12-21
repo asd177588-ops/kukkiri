@@ -56,6 +56,29 @@ class FakeRclone:
             found.add("".join(chars))
         return found
 
+    def _included(self, cmd) -> set[str] | None:
+        if "--filter-from" not in cmd:
+            return None
+        path = Path(cmd[cmd.index("--filter-from") + 1])
+        found = set()
+        explicit = False
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.startswith("+ /"):
+                continue
+            explicit = True
+            pattern = line[3:]
+            chars = []
+            index = 0
+            while index < len(pattern):
+                if pattern[index] == "\\" and index + 1 < len(pattern):
+                    chars.append(pattern[index + 1])
+                    index += 2
+                else:
+                    chars.append(pattern[index])
+                    index += 1
+            found.add("".join(chars))
+        return found if explicit else None
+
     def _rclone(self, cmd):
         op = cmd[1]
         if op == "copy":
@@ -65,8 +88,11 @@ class FakeRclone:
             dest = Path(cmd[3])
             dest.mkdir(parents=True, exist_ok=True)
             excluded = self._excluded(cmd)
+            included = self._included(cmd)
             for rel, data in self.remote.items():
                 if rel in excluded or worker.safe_rel(rel) is None or not worker.is_video(rel):
+                    continue
+                if included is not None and rel not in included:
                     continue
                 target = dest / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -132,6 +158,7 @@ class WorkerTest(unittest.TestCase):
             max_cycles=1,
             log_level="info",
             rclone="rclone",
+            local_pending_limit=3,
         )
         values.update(overrides)
         return worker.Config(**values)
@@ -167,13 +194,7 @@ class WorkerTest(unittest.TestCase):
         saved = json.loads(fake.state_uploads[-1][2])
         self.assertIn("clip.mp4", saved["done"])
         self.assertIn("nested/clip.mkv", saved["done"])
-        copy = next(cmd for cmd in again.commands if cmd[1] == "copy")
-        self.assertIn("--filter-from", copy)
-        self.assertNotIn("--include", copy)
-        rules = Path(copy[copy.index("--filter-from") + 1]).read_text(encoding="utf-8")
-        self.assertLess(rules.index("- /clip.mp4"), rules.index("+ *.mp4"))
-        self.assertIn("- /nested/clip.mkv", rules)
-        self.assertTrue(rules.endswith("- *\n"))
+        self.assertFalse(any(cmd[1] == "copy" for cmd in again.commands))
         self.assertFalse((config.local_input / "clip.mp4").exists())
 
     def test_skips_partial_download_and_unsafe_path(self):
@@ -256,8 +277,27 @@ class WorkerTest(unittest.TestCase):
         rules = Path(copy[copy.index("--filter-from") + 1]).read_text(encoding="utf-8")
         self.assertIn("- /clip.mp4", rules)
         self.assertIn("- /weird\\[name\\].mp4", rules)
-        self.assertNotIn("new.mp4", rules)
+        self.assertLess(rules.index("- /clip.mp4"), rules.index("+ /new.mp4"))
+        self.assertTrue(rules.endswith("- *\n"))
         self.assertNotIn("--include", copy)
+
+    def test_local_queue_stops_at_three_pending_files(self):
+        remote = {f"clip{i}.mp4": f"video-{i}".encode() for i in range(5)}
+        config = self.config(max_cycles=1)
+        for rel in ("clip3.mp4", "clip4.mp4"):
+            (config.local_input).mkdir(parents=True, exist_ok=True)
+            (config.local_input / rel).write_bytes(remote[rel])
+        fake = FakeRclone(remote)
+        self.assertEqual(worker.run(config, fake, self.sleeps.append), 0)
+        left = sorted(path.name for path in config.local_input.glob("*.mp4"))
+        self.assertEqual(left, [])
+        copied = [cmd for cmd in fake.commands if cmd[1] == "copy"]
+        self.assertEqual(len(copied), 1)
+        rules = Path(copied[0][copied[0].index("--filter-from") + 1]).read_text(encoding="utf-8")
+        self.assertIn("+ /clip0.mp4", rules)
+        self.assertIn("+ /clip2.mp4", rules)
+        self.assertNotIn("+ /clip3.mp4", rules)
+        self.assertEqual(len(fake.restore_calls), 3)
 
     def test_rclone_copy_failure_continues_and_restores_local_files(self):
         fake = FakeRclone({"clip.mp4": b"video-bytes", "new.mp4": b"new-bytes"}, fail_copy=1)
