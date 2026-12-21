@@ -186,3 +186,22 @@ see `CONTRIBUTING.md`.
 - Roboflow's [RF-DETR](https://github.com/roboflow/rf-detr): the detector
 - Lightricks' [LTX-2](https://github.com/Lightricks/LTX-2): the video diffusion model behind kiyo-ltx
 - Special thanks to testers: secretsecret
+
+## Personal setup
+
+This fork's PikPak queue runs on one worker. The model is `kiyo-ltx-v1.2`. One video fills the RTX 5090, so do not start a second worker. The weights are already in `~/.cache/kukkiri/weights` on this machine.
+
+```bash
+cd /workspace/kukkiri
+python3 scripts/pikpak_ltx_worker.py \
+  --source /LTX/queue --dest /LTX \
+  --kukkiri /root/kukkiri/.venv/bin/kukkiri \
+  --model kiyo-ltx-v1.2
+```
+
+If `/root/kukkiri/.venv/bin/kukkiri` is missing, the worker uses this checkout's `.venv/bin/kukkiri`.
+
+- `/root/work/state.json` is the queue history. Files listed there are not downloaded again.
+- After a restored file is uploaded, the local source and the local result are deleted.
+- The log shows download progress and restore progress (`preparing`, `remaster`, `remux`). `remaster: 2.2%` means 2.2% of the frames have been written.
+- Push working changes on this fork to `origin` `main` (`asd177588-ops/kukkiri`).
