@@ -171,9 +171,13 @@ class GrowingMp4:
                 except Exception as e:
                     logger.warning(f"the live stream stopped: {e!r}; the restore goes on")
             _, vs, audio = streams(out)
+            audio_open = True
 
             def mux(pkt, source: int | None = None) -> None:
-                if live:
+                nonlocal audio_open
+                if source is not None and not audio_open:
+                    return
+                if live and (source is None or audio_open):
                     try:
                         one = _copy(pkt)
                         one.stream = live[0][1] if source is None else live[0][2][source]
@@ -181,7 +185,15 @@ class GrowingMp4:
                     except Exception as e:
                         live_stopped(e)
                 pkt.stream = vs if source is None else audio[source]
-                out.mux(pkt)
+                try:
+                    out.mux(pkt)
+                except Exception as e:
+                    if source is None:
+                        raise
+                    # The preview file's audio is not the finished track. One bad packet,
+                    # often a tiny overlap at the end, used to abort a finished restore.
+                    audio_open = False
+                    logger.warning(f"preview audio stopped: {e!r}; the restore goes on")
 
             start = (ain.start_time or 0) / 1e6
             packets = ain.demux(*ain.streams.audio) if audio else iter(())
