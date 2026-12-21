@@ -96,13 +96,19 @@ Open the device URL it prints, enter the code, and approve it as `asd177588-ops`
 git -c credential.helper='!gh auth git-credential' push origin HEAD
 ```
 
-## 5. Start the worker
+## 5. Start the workers
 
-Run one process. A second worker downloads the same queue again and fights for the GPU. One restore already fills the RTX 5090.
+Start both processes. Do not start a second restore. One restore already fills the RTX 5090. The transfer process is the only one that runs rclone, and it runs one rclone command at a time.
 
 ```bash
 cd /workspace/kukkiri
 python3 scripts/pikpak_ltx_worker.py \
+  --role transfer \
+  --source /LTX/queue --dest /LTX \
+  --kukkiri /workspace/kukkiri/.venv/bin/kukkiri \
+  --model kiyo-ltx-v1.2
+python3 scripts/pikpak_ltx_worker.py \
+  --role restore \
   --source /LTX/queue --dest /LTX \
   --kukkiri /workspace/kukkiri/.venv/bin/kukkiri \
   --model kiyo-ltx-v1.2

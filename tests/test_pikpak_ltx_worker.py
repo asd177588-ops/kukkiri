@@ -342,6 +342,74 @@ class WorkerTest(unittest.TestCase):
         self.assertTrue(rules.endswith("- *\n"))
         self.assertNotIn("--include", copy)
 
+    def test_restore_role_does_not_download_or_upload(self):
+        config = self.config(max_cycles=1)
+        config.role = "restore"
+        source = config.local_input / "clip.mp4"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"video-bytes")
+        fake = FakeRclone({"clip.mp4": b"video-bytes"})
+        self.assertEqual(worker.run(config, fake, self.sleeps.append), 0)
+        self.assertEqual(len(fake.restore_calls), 1)
+        self.assertEqual(fake.uploads, [])
+        self.assertFalse(any(cmd[1] == "copy" for cmd in fake.commands))
+        output = config.local_output / "clip_restored.mp4"
+        self.assertTrue(output.is_file())
+        state = json.loads(config.state_path.read_text(encoding="utf-8"))
+        self.assertFalse(state["done"]["clip.mp4"]["uploaded"])
+        self.assertEqual(state.get("inflight"), "")
+
+    def test_transfer_role_uploads_without_restore(self):
+        config = self.config(max_cycles=1)
+        config.role = "transfer"
+        output = config.local_output / "clip_restored.mp4"
+        output.parent.mkdir(parents=True)
+        output.write_bytes(b"restored-video")
+        config.state_path.write_text(json.dumps({
+            "done": {"clip.mp4": {"size": 11, "output": "clip_restored.mp4", "uploaded": False, "upload_attempts": 0}},
+            "failed": {},
+        }), encoding="utf-8")
+        fake = FakeRclone({"clip.mp4": b"video-bytes"})
+        self.assertEqual(worker.run(config, fake, self.sleeps.append), 0)
+        self.assertEqual(fake.restore_calls, [])
+        self.assertEqual(len(fake.uploads), 1)
+        self.assertFalse(output.exists())
+        state = json.loads(config.state_path.read_text(encoding="utf-8"))
+        self.assertTrue(state["done"]["clip.mp4"]["uploaded"])
+
+    def test_restore_pauses_while_two_uploads_wait(self):
+        config = self.config(max_cycles=1)
+        config.role = "restore"
+        source = config.local_input / "clip.mp4"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"video-bytes")
+        done = {}
+        for name in ("a.mp4", "b.mp4"):
+            out = config.local_output / f"{name[:-4]}_restored.mp4"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(b"restored-video")
+            done[name] = {"size": 3, "output": out.name, "uploaded": False, "upload_attempts": 0}
+        config.state_path.write_text(json.dumps({"done": done, "failed": {}}), encoding="utf-8")
+        fake = FakeRclone({})
+        self.assertEqual(worker.run(config, fake, self.sleeps.append), 0)
+        self.assertEqual(fake.restore_calls, [])
+
+    def test_inflight_file_is_kept_when_the_queue_is_trimmed(self):
+        config = self.config()
+        config.local_input.mkdir(parents=True)
+        state = {"done": {}, "failed": {}, "inflight": "clip4.mp4"}
+        manifest = {}
+        for index in range(5):
+            rel = f"clip{index}.mp4"
+            path = config.local_input / rel
+            path.write_bytes(b"12345")
+            manifest[rel] = 5
+        keep = worker.choose_local_pending(config, manifest, state)
+        self.assertIn("clip4.mp4", keep)
+        self.assertEqual(len(keep), 3)
+        worker.release_extra_local_videos(config, set(keep))
+        self.assertTrue((config.local_input / "clip4.mp4").is_file())
+
     def test_local_queue_stops_at_three_pending_files(self):
         remote = {f"clip{i}.mp4": f"video-{i}".encode() for i in range(5)}
         config = self.config(max_cycles=1)

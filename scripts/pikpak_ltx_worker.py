@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import fcntl
 import json
 import os
 import re
@@ -40,6 +41,7 @@ import signal
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -72,6 +74,8 @@ _NAME_MISMATCH_RE = re.compile(
     r'uploaded file name mismatch: expected "(?P<expected>[^"]+)", got "(?P<got>[^"]+)"'
 )
 LOCAL_PENDING_LIMIT = 3
+PENDING_UPLOAD_LIMIT = 2
+MIN_FREE_FOR_RESTORE = 8 * 1024 ** 3
 
 
 @dataclass
@@ -91,6 +95,7 @@ class Config:
     log_level: str
     rclone: str
     local_pending_limit: int = LOCAL_PENDING_LIMIT
+    role: str = "all"
 
 
 @dataclass(frozen=True)
@@ -197,7 +202,11 @@ def choose_local_pending(config: Config, manifest: dict[str, int], state: dict) 
         rel for rel in sorted(manifest)
         if history_entry(state, rel, manifest[rel]) is None
     ]
-    pinned = [rel for rel in pending if restore_in_progress(config, rel)]
+    inflight = state.get("inflight") or ""
+    pinned = [
+        rel for rel in pending
+        if rel == inflight or restore_in_progress(config, rel)
+    ]
     chosen: list[str] = []
     for rel in pinned + pending:
         if rel in chosen:
@@ -289,7 +298,7 @@ def reclaim_uploaded(config: Config, state: dict) -> None:
 
 
 def load_state(path: Path) -> dict:
-    empty = {"done": {}, "failed": {}}
+    empty = {"done": {}, "failed": {}, "inflight": ""}
     if not path.is_file():
         return empty
     try:
@@ -300,10 +309,46 @@ def load_state(path: Path) -> dict:
         return empty
     done = data.get("done")
     failed = data.get("failed")
+    inflight = data.get("inflight")
     return {
         "done": done if isinstance(done, dict) else {},
         "failed": failed if isinstance(failed, dict) else {},
+        "inflight": inflight if isinstance(inflight, str) else "",
     }
+
+
+@contextmanager
+def state_lock(config: Config):
+    """Exclusive lock so the restore and transfer processes can share the history."""
+    path = config.state_path.with_name("state.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def commit_entries(config: Config, state: dict, rels: set[str], inflight: str | None = None) -> None:
+    """Write this process's rows into the latest history without dropping other rows."""
+    with state_lock(config):
+        fresh = load_state(config.state_path)
+        for rel in rels:
+            if rel in state.get("done", {}):
+                fresh["done"][rel] = state["done"][rel]
+            else:
+                fresh["done"].pop(rel, None)
+            if rel in state.get("failed", {}):
+                fresh["failed"][rel] = state["failed"][rel]
+            else:
+                fresh["failed"].pop(rel, None)
+        if inflight is not None:
+            fresh["inflight"] = inflight
+        save_state(config.state_path, fresh)
+        state["done"] = fresh["done"]
+        state["failed"] = fresh["failed"]
+        state["inflight"] = fresh.get("inflight", "")
 
 
 def save_state(path: Path, state: dict) -> None:
@@ -623,24 +668,26 @@ def _manifest_from_lsjson(stdout: str) -> dict[str, int]:
     return manifest
 
 
-def sync_remote(config: Config, runner, state: dict) -> dict[str, int]:
+def sync_remote(config: Config, runner, state: dict, only_one: bool = False) -> tuple[dict[str, int], int]:
     """Copy new videos from PikPak. History entries are not downloaded again."""
     spec = remote_spec(config.remote, config.source)
     config.local_input.mkdir(parents=True, exist_ok=True)
     listed = runner([config.rclone, "lsjson", spec, "--recursive", "--files-only", *RCLONE_FAILFAST])
     if listed.returncode != 0:
         log(f"rclone lsjson failed: {command_failure(listed, 'rclone lsjson failed')}")
-        return {}
+        return {}, 0
     manifest = _manifest_from_lsjson(listed.stdout)
     skip = [rel for rel, size in manifest.items() if history_entry(state, rel, size)]
     keep = choose_local_pending(config, manifest, state)
     release_extra_local_videos(config, set(keep))
     needed = [rel for rel in keep if not local_video_ready(config, rel, manifest[rel])]
+    if only_one:
+        needed = needed[:1]
     for rel in skip:
         remove_local_source(config, rel, manifest[rel])
     if not needed:
         log(f"local queue {sum(1 for rel in keep if local_video_ready(config, rel, manifest[rel]))}/{config.local_pending_limit}, nothing to download")
-        return manifest
+        return manifest, 0
     total = sum(manifest[rel] for rel in needed)
     log(f"download {len(needed)} file(s), {total / 1e6:.0f} MB (local limit {config.local_pending_limit})")
     filter_path = exclude_filter_path(config)
@@ -668,10 +715,15 @@ def sync_remote(config: Config, runner, state: dict) -> dict[str, int]:
     copied = runner(copy_cmd)
     if copied.returncode != 0:
         log(f"rclone copy failed: {command_failure(copied, 'rclone copy failed')}")
-    return manifest
+    return manifest, len(needed)
 
 
-def claim_next(config: Config, manifest: dict[str, int], state: dict) -> Job | None:
+def claim_next(
+    config: Config,
+    manifest: dict[str, int],
+    state: dict,
+    stages: tuple[str, ...] = ("restore", "upload"),
+) -> Job | None:
     """Pick one video that still needs restore or upload. History skips finished paths."""
     for rel in sorted(manifest):
         size = manifest[rel]
@@ -679,7 +731,7 @@ def claim_next(config: Config, manifest: dict[str, int], state: dict) -> Job | N
             continue
         done = history_entry(state, rel, size)
         if done is not None:
-            if not config.dest or done.get("uploaded"):
+            if "upload" not in stages or not config.dest or done.get("uploaded"):
                 continue
             attempts = int(done.get("upload_attempts") or 0)
             if attempts >= config.max_attempts:
@@ -695,6 +747,8 @@ def claim_next(config: Config, manifest: dict[str, int], state: dict) -> Job | N
         if isinstance(failed, dict) and failed.get("size") == size:
             if int(failed.get("attempts") or 0) >= config.max_attempts:
                 continue
+        if "restore" not in stages:
+            continue
         return Job(rel, size, "restore")
     return None
 
@@ -721,7 +775,7 @@ def _give_up(config: Config, state: dict, rel: str, size: int, detail: str) -> N
         "upload_attempts": 0,
         "skipped": True,
     }
-    save_state(config.state_path, state)
+    commit_entries(config, state, {rel}, inflight="")
     remove_local_source(config, rel, size)
     remove_local_output(config, output_rel(rel))
     log(f"skipped {rel} after {config.max_attempts} failures: {detail[:200]}")
@@ -759,7 +813,7 @@ def remote_object_size(config: Config, runner, remote_path: str) -> int | None:
 def _finish_upload(config: Config, state: dict, rel: str) -> None:
     done = state["done"][rel]
     done["uploaded"] = True
-    save_state(config.state_path, state)
+    commit_entries(config, state, {rel})
     log(f"uploaded {rel}")
     reclaim_uploaded(config, state)
 
@@ -825,7 +879,7 @@ def _upload(config: Config, runner, state: dict, rel: str) -> bool:
         done["uploaded"] = False
         done["upload_attempts"] = int(done.get("upload_attempts") or 0) + 1
         log(f"upload failed {rel}: {detail[:300]}")
-        save_state(config.state_path, state)
+        commit_entries(config, state, {rel})
         return False
     _finish_upload(config, state, rel)
     return True
@@ -862,7 +916,7 @@ def _restore(config: Config, runner, state: dict, job: Job) -> bool:
             "upload_attempts": 0,
             "skipped": True,
         }
-        save_state(config.state_path, state)
+        commit_entries(config, state, {job.rel}, inflight="")
         remove_local_source(config, job.rel, job.size)
         log(f"skipped {job.rel}: nothing to restore")
         return True
@@ -870,7 +924,7 @@ def _restore(config: Config, runner, state: dict, job: Job) -> bool:
         if out.exists():
             out.unlink()
         _record_failure(state, job.rel, job.size)
-        save_state(config.state_path, state)
+        commit_entries(config, state, {job.rel})
         attempts = state["failed"][job.rel]["attempts"]
         detail = _failure_detail(result)
         log(f"restore failed {job.rel} attempts={attempts}: {detail}")
@@ -884,10 +938,10 @@ def _restore(config: Config, runner, state: dict, job: Job) -> bool:
         "uploaded": not bool(config.dest),
         "upload_attempts": 0,
     }
-    save_state(config.state_path, state)
+    commit_entries(config, state, {job.rel}, inflight="")
     log(f"restored {job.rel}")
     remove_local_source(config, job.rel, job.size)
-    if config.dest:
+    if config.dest and config.role != "restore":
         return _upload(config, runner, state, job.rel)
     return True
 
@@ -898,10 +952,130 @@ def process_job(config: Config, runner, state: dict, job: Job) -> bool:
     return _restore(config, runner, state, job)
 
 
+def local_manifest(config: Config) -> dict[str, int]:
+    """Sizes of complete videos already in the local inbox."""
+    found: dict[str, int] = {}
+    if not config.local_input.is_dir():
+        return found
+    for path in config.local_input.rglob("*"):
+        if not path.is_file() or path.name.endswith(".partial") or not is_video(path.name):
+            continue
+        rel = path.relative_to(config.local_input).as_posix()
+        if safe_rel(rel) is None:
+            continue
+        found[rel] = path.stat().st_size
+    return found
+
+
+def pending_upload_rels(config: Config, state: dict) -> list[str]:
+    """Restored videos still on disk that have upload attempts left."""
+    found = []
+    for rel, done in state.get("done", {}).items():
+        if not isinstance(done, dict) or done.get("uploaded") or done.get("skipped"):
+            continue
+        if int(done.get("upload_attempts") or 0) >= config.max_attempts:
+            continue
+        out = config.local_output / str(done.get("output") or "")
+        if out.is_file() and out.stat().st_size > 0:
+            found.append(rel)
+    return sorted(found)
+
+
+def restore_allowed(config: Config, state: dict) -> bool:
+    """False when finished files or low disk should stop another restore."""
+    for rel in local_manifest(config):
+        if restore_in_progress(config, rel) or state.get("inflight") == rel:
+            return True
+    if len(pending_upload_rels(config, state)) >= PENDING_UPLOAD_LIMIT:
+        return False
+    try:
+        free = shutil.disk_usage(config.local_output).free
+    except OSError:
+        free = shutil.disk_usage("/").free
+    return free >= MIN_FREE_FOR_RESTORE
+
+
+def _idle(config: Config, sleep_fn, idle_rounds: int) -> tuple[int, bool]:
+    idle_rounds += 1
+    if config.max_cycles is not None and idle_rounds >= config.max_cycles:
+        return idle_rounds, True
+    log(f"idle; next poll in {config.poll_seconds:g}s")
+    sleep_fn(config.poll_seconds)
+    return idle_rounds, False
+
+
+def run_restore(config: Config, runner, sleep_fn) -> int:
+    """Restore one local video at a time. Downloads and uploads stay in the other process."""
+    config.local_input.mkdir(parents=True, exist_ok=True)
+    config.local_output.mkdir(parents=True, exist_ok=True)
+    idle_rounds = 0
+    while True:
+        state = load_state(config.state_path)
+        if not restore_allowed(config, state):
+            log(f"restore paused: {len(pending_upload_rels(config, state))} upload(s) waiting or disk is low")
+            idle_rounds, stopped = _idle(config, sleep_fn, idle_rounds)
+            if stopped:
+                return 0
+            continue
+        job = claim_next(config, local_manifest(config), state, stages=("restore",))
+        if job is None:
+            idle_rounds, stopped = _idle(config, sleep_fn, idle_rounds)
+            if stopped:
+                return 0
+            continue
+        idle_rounds = 0
+        state["inflight"] = job.rel
+        commit_entries(config, state, set(), inflight=job.rel)
+        try:
+            process_job(config, runner, state, job)
+        finally:
+            fresh = load_state(config.state_path)
+            if fresh.get("inflight") == job.rel:
+                commit_entries(config, fresh, set(), inflight="")
+        if config.max_cycles is not None:
+            return 0
+
+
+def run_transfer(config: Config, runner, sleep_fn) -> int:
+    """Download, upload, and publish history. Only one rclone command runs at a time."""
+    config.local_input.mkdir(parents=True, exist_ok=True)
+    config.local_output.mkdir(parents=True, exist_ok=True)
+    published = config.state_path.stat().st_mtime if config.state_path.is_file() else 0.0
+    idle_rounds = 0
+    while True:
+        state = load_state(config.state_path)
+        uploads = pending_upload_rels(config, state)
+        copied = 0
+        if uploads:
+            _upload(config, runner, state, uploads[0])
+        else:
+            try:
+                _manifest, copied = sync_remote(config, runner, state, only_one=True)
+            except Exception as exc:
+                log(f"sync failed: {exc}")
+                copied = 0
+        mtime = config.state_path.stat().st_mtime if config.state_path.is_file() else 0.0
+        if mtime > published:
+            publish_state(config, runner)
+            published = config.state_path.stat().st_mtime if config.state_path.is_file() else mtime
+        if uploads or copied:
+            idle_rounds = 0
+            if config.max_cycles is not None:
+                return 0
+            continue
+        idle_rounds, stopped = _idle(config, sleep_fn, idle_rounds)
+        if stopped:
+            return 0
+
+
 def run(config: Config, runner=None, sleep_fn=time.sleep) -> int:
     """Poll PikPak until stopped. ``max_cycles`` limits idle polls for tests."""
     if runner is None:
         runner = subprocess_runner
+    if config.role == "restore":
+        return run_restore(config, runner, sleep_fn)
+    if config.role == "transfer":
+        return run_transfer(config, runner, sleep_fn)
     config.local_input.mkdir(parents=True, exist_ok=True)
     config.local_output.mkdir(parents=True, exist_ok=True)
     state = load_state(config.state_path)
@@ -910,7 +1084,7 @@ def run(config: Config, runner=None, sleep_fn=time.sleep) -> int:
     while True:
         reclaim_uploaded(config, state)
         try:
-            manifest = sync_remote(config, runner, state)
+            manifest, _copied = sync_remote(config, runner, state)
         except Exception as exc:
             log(f"sync failed: {exc}")
             manifest = {}
@@ -952,6 +1126,12 @@ def parse_args(argv: list[str] | None = None) -> Config:
     parser.add_argument("--max-attempts", type=int, default=3, help="Skip a video after this many restore failures")
     parser.add_argument("--max-cycles", type=int, default=None, help="Stop after this many idle polls (tests)")
     parser.add_argument("--rclone", default=os.environ.get("RCLONE_BIN", "rclone"))
+    parser.add_argument(
+        "--role",
+        choices=("all", "restore", "transfer"),
+        default="all",
+        help="all runs the whole queue in one process; restore and transfer split that work",
+    )
     args = parser.parse_args(argv)
     if not args.source:
         parser.error("--source is required (or set PIKPAK_SOURCE)")
@@ -977,6 +1157,7 @@ def parse_args(argv: list[str] | None = None) -> Config:
         log_level="info",
         rclone=args.rclone,
         local_pending_limit=LOCAL_PENDING_LIMIT,
+        role=args.role,
     )
 
 
