@@ -36,6 +36,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -51,6 +52,20 @@ VIDEO_SUFFIXES = {
     ".wmv", ".ts", ".m2ts", ".mpg", ".mpeg", ".flv",
 }
 INCLUDE_GLOBS = tuple(f"*{suffix}" for suffix in sorted(VIDEO_SUFFIXES))
+# Fail a stalled transfer instead of retrying until the worker looks stuck.
+RCLONE_FAILFAST = (
+    "--retries",
+    "1",
+    "--low-level-retries",
+    "2",
+    "--retries-sleep",
+    "1s",
+    "--timeout",
+    "30s",
+    "--contimeout",
+    "15s",
+)
+RCLONE_STALL_S = 45.0
 
 
 @dataclass
@@ -429,13 +444,15 @@ class _RcloneStats:
             self._echo.feed(line + "\n")
 
 
-def _stream_pipe(pipe, collect: list[str], echo: _ProgressEcho | None) -> None:
+def _stream_pipe(pipe, collect: list[str], echo: _ProgressEcho | None, activity: list[float] | None = None) -> None:
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     try:
         while True:
             chunk = pipe.read(4096)
             if not chunk:
                 break
+            if activity is not None:
+                activity[0] = time.monotonic()
             text = decoder.decode(chunk)
             collect.append(text)
             if echo is not None:
@@ -461,9 +478,11 @@ def _stream_echo(cmd: list[str]) -> _ProgressEcho | _RcloneStats | None:
     return None
 
 
-def subprocess_runner(cmd: list[str], env: dict | None = None, cwd: str | None = None) -> CmdResult:
+def subprocess_runner(cmd: list[str], env: dict | None = None, cwd: str | None = None, stall_s: float | None = None) -> CmdResult:
     echo = _stream_echo(cmd)
-    if echo is None:
+    is_rclone = bool(cmd) and Path(cmd[0]).name == "rclone"
+    limit = RCLONE_STALL_S if stall_s is None and is_rclone else stall_s
+    if echo is None and limit is None:
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=cwd)
         except FileNotFoundError as exc:
@@ -471,23 +490,46 @@ def subprocess_runner(cmd: list[str], env: dict | None = None, cwd: str | None =
             return CmdResult(127, "", f"command not found: {missing}")
         return CmdResult(proc.returncode, proc.stdout, proc.stderr)
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env=env, cwd=cwd)
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env=env, cwd=cwd, start_new_session=True
+        )
     except FileNotFoundError as exc:
         missing = exc.filename or (cmd[0] if cmd else "command")
         return CmdResult(127, "", f"command not found: {missing}")
     stdout_parts: list[str] = []
     stderr_parts: list[str] = []
+    activity = [time.monotonic()]
     assert proc.stdout is not None and proc.stderr is not None
     threads = [
-        threading.Thread(target=_stream_pipe, args=(proc.stdout, stdout_parts, None), daemon=True),
-        threading.Thread(target=_stream_pipe, args=(proc.stderr, stderr_parts, echo), daemon=True),
+        threading.Thread(target=_stream_pipe, args=(proc.stdout, stdout_parts, None, activity), daemon=True),
+        threading.Thread(target=_stream_pipe, args=(proc.stderr, stderr_parts, echo, activity), daemon=True),
     ]
     for thread in threads:
         thread.start()
-    returncode = proc.wait()
+    returncode = proc.wait() if limit is None else _wait_or_stall(proc, activity, limit, stderr_parts)
     for thread in threads:
-        thread.join()
+        thread.join(timeout=2)
     return CmdResult(returncode, "".join(stdout_parts), "".join(stderr_parts))
+
+
+def _wait_or_stall(proc: subprocess.Popen, activity: list[float], stall_s: float, stderr_parts: list[str]) -> int:
+    """Return when the process exits. Kill it when it goes silent."""
+    while True:
+        code = proc.poll()
+        if code is not None:
+            return code
+        if time.monotonic() - activity[0] > stall_s:
+            stderr_parts.append(f"\nrclone stalled for {stall_s:g}s\n")
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            return 124
+        time.sleep(0.05)
 
 
 def _manifest_from_lsjson(stdout: str) -> dict[str, int]:
@@ -508,9 +550,10 @@ def sync_remote(config: Config, runner, state: dict) -> dict[str, int]:
     """Copy new videos from PikPak. History entries are not downloaded again."""
     spec = remote_spec(config.remote, config.source)
     config.local_input.mkdir(parents=True, exist_ok=True)
-    listed = runner([config.rclone, "lsjson", spec, "--recursive", "--files-only"])
+    listed = runner([config.rclone, "lsjson", spec, "--recursive", "--files-only", *RCLONE_FAILFAST])
     if listed.returncode != 0:
-        raise RuntimeError(command_failure(listed, "rclone lsjson failed"))
+        log(f"rclone lsjson failed: {command_failure(listed, 'rclone lsjson failed')}")
+        return {}
     manifest = _manifest_from_lsjson(listed.stdout)
     skip = [rel for rel, size in manifest.items() if history_entry(state, rel, size)]
     copy_cmd = [
@@ -520,12 +563,9 @@ def sync_remote(config: Config, runner, state: dict) -> dict[str, int]:
         str(config.local_input),
         "--ignore-case",
         "--size-only",
-        "--retries",
-        "3",
-        "--low-level-retries",
-        "10",
         "--transfers",
         "4",
+        *RCLONE_FAILFAST,
         "--stats",
         "10s",
         "--stats-one-line",
@@ -547,7 +587,7 @@ def sync_remote(config: Config, runner, state: dict) -> dict[str, int]:
             copy_cmd.extend(["--include", pattern])
     copied = runner(copy_cmd)
     if copied.returncode != 0:
-        raise RuntimeError(command_failure(copied, "rclone copy failed"))
+        log(f"rclone copy failed: {command_failure(copied, 'rclone copy failed')}")
     for rel in skip:
         remove_local_source(config, rel, manifest[rel])
     return manifest
@@ -607,7 +647,7 @@ def _upload(config: Config, runner, state: dict, rel: str) -> bool:
         return False
     destination = remote_file(config.remote, config.dest, str(done["output"]))
     log(f"upload {done['output']}")
-    result = runner([config.rclone, "copyto", str(out), destination])
+    result = runner([config.rclone, "copyto", str(out), destination, *RCLONE_FAILFAST])
     if result.returncode != 0:
         done["uploaded"] = False
         done["upload_attempts"] = int(done.get("upload_attempts") or 0) + 1

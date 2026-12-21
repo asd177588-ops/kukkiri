@@ -204,4 +204,5 @@ If `/root/kukkiri/.venv/bin/kukkiri` is missing, the worker uses this checkout's
 - `/root/work/state.json` is the queue history. Files listed there are not downloaded again.
 - After a restored file is uploaded, the local source and the local result are deleted.
 - The log shows download progress and restore progress (`preparing`, `remaster`, `remux`). `remaster: 2.2%` means 2.2% of the frames have been written.
+- A failed or stalled rclone command is logged and the worker goes on to the next poll. Files already downloaded are still restored.
 - Push working changes on this fork to `origin` `main` (`asd177588-ops/kukkiri`).

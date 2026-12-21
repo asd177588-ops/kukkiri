@@ -15,11 +15,12 @@ import pikpak_ltx_worker as worker
 
 
 class FakeRclone:
-    def __init__(self, remote, fail_restore=0, fail_uploads=0, truncate=None):
+    def __init__(self, remote, fail_restore=0, fail_uploads=0, truncate=None, fail_copy=0):
         self.remote = dict(remote)
         self.fail_restore = fail_restore
         self.fail_uploads = fail_uploads
         self.truncate = set(truncate or ())
+        self.fail_copy = fail_copy
         self.restore_calls = []
         self.uploads = []
         self.envs = []
@@ -56,6 +57,9 @@ class FakeRclone:
     def _rclone(self, cmd):
         op = cmd[1]
         if op == "copy":
+            if self.fail_copy > 0:
+                self.fail_copy -= 1
+                return worker.CmdResult(1, "", "directory not found")
             dest = Path(cmd[3])
             dest.mkdir(parents=True, exist_ok=True)
             excluded = self._excluded(cmd)
@@ -237,6 +241,27 @@ class WorkerTest(unittest.TestCase):
         self.assertIn("- /weird\\[name\\].mp4", rules)
         self.assertNotIn("new.mp4", rules)
         self.assertNotIn("--include", copy)
+
+    def test_rclone_copy_failure_continues_and_restores_local_files(self):
+        fake = FakeRclone({"clip.mp4": b"video-bytes", "new.mp4": b"new-bytes"}, fail_copy=1)
+        config = self.config(max_cycles=1)
+        config.local_input.mkdir(parents=True)
+        (config.local_input / "clip.mp4").write_bytes(b"video-bytes")
+        self.assertEqual(worker.run(config, fake, self.sleeps.append), 0)
+        self.assertEqual(len(fake.restore_calls), 1)
+        self.assertTrue(str(fake.restore_calls[0][2]).endswith("clip.mp4"))
+        copy = next(cmd for cmd in fake.commands if cmd[1] == "copy")
+        self.assertIn("--timeout", copy)
+        self.assertEqual(copy[copy.index("--retries") + 1], "1")
+        self.assertEqual(self.sleeps, [])
+
+    def test_stalled_rclone_is_killed(self):
+        script = self.root / "rclone"
+        script.write_text("#!/bin/sh\nsleep 5\n", encoding="utf-8")
+        script.chmod(0o755)
+        result = worker.subprocess_runner([str(script), "lsjson", "pikpak:queue"], stall_s=0.3)
+        self.assertEqual(result.returncode, 124)
+        self.assertIn("stalled", result.stderr)
 
     def test_idle_poll_sleeps_only_when_empty(self):
         fake = FakeRclone({})
