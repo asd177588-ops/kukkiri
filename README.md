@@ -201,7 +201,7 @@ python3 scripts/pikpak_ltx_worker.py \
 
 If that binary is missing, the worker looks for `.venv/bin/kukkiri` in this checkout. There is no separate install at `/root/kukkiri`.
 
-- `/root/work/state.json` is the queue history. Files listed there are not downloaded again.
+- `/root/work/state.json` is the queue history. Files listed there are not downloaded again. After each video the worker overwrites `state.json` in the process queue (`pikpak:LTX/queue/state.json`). On a new disk, copy that file to `/root/work/state.json` before starting the worker.
 - After a restored file is uploaded, the local source and the local result are deleted. A file with no mosaic, or one that fails restore 3 times, is recorded and deleted too, so it is not downloaded again.
 - The log shows download progress and restore progress (`preparing`, `remaster`, `remux`). `remaster: 2.2%` means 2.2% of the frames have been written.
 - A failed or stalled rclone command is logged and the worker goes on to the next poll. Files already downloaded are still restored.

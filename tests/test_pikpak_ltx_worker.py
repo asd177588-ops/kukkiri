@@ -24,6 +24,7 @@ class FakeRclone:
         self.skip_restore = skip_restore
         self.restore_calls = []
         self.uploads = []
+        self.state_uploads = []
         self.envs = []
         self.commands = []
 
@@ -80,6 +81,10 @@ class FakeRclone:
             ]
             return worker.CmdResult(0, json.dumps(items))
         if op == "copyto":
+            dest = cmd[3]
+            if dest.endswith("/state.json") or dest.endswith(":state.json"):
+                self.state_uploads.append((cmd[2], dest, Path(cmd[2]).read_bytes()))
+                return worker.CmdResult(0)
             if self.fail_uploads > 0:
                 self.fail_uploads -= 1
                 return worker.CmdResult(1, "", "upload failed")
@@ -156,6 +161,12 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(worker.run(config, again, self.sleeps.append), 0)
         self.assertEqual(again.restore_calls, [])
         self.assertEqual(again.uploads, [])
+        self.assertEqual(again.state_uploads, [])
+        self.assertTrue(fake.state_uploads)
+        self.assertTrue(all(dest == "pikpak:incoming/state.json" for _src, dest, _body in fake.state_uploads))
+        saved = json.loads(fake.state_uploads[-1][2])
+        self.assertIn("clip.mp4", saved["done"])
+        self.assertIn("nested/clip.mkv", saved["done"])
         copy = next(cmd for cmd in again.commands if cmd[1] == "copy")
         self.assertIn("--filter-from", copy)
         self.assertNotIn("--include", copy)

@@ -12,10 +12,17 @@ A reboot of the **same** machine keeps the disk. Skip to [Start the worker](#sta
 | `/workspace/kukkiri/.venv` | kukkiri and its packages, about 10 GB | `./install.sh` |
 | `~/.cache/kukkiri/weights` | models, about 17 GB for kiyo-ltx-v1.2 | first `restore` downloads them |
 | `/root/.config/rclone/rclone.conf` | PikPak login | `rclone config` again |
-| `/root/work/state.json` | videos already processed | those videos are downloaded and restored again |
+| `/root/work/state.json` | videos already processed | pull the copy in the process queue, or those videos are downloaded and restored again |
 | `/root/.config/gh` | GitHub login, only for `git push` | `gh auth login` again |
 
-Copy `state.json` off the machine before you throw the disk away if you do not want the queue processed a second time. It is small and has no passwords.
+After each video, the worker overwrites `state.json` in the process queue (`--source`, usually `pikpak:LTX/queue/state.json`). On a new disk, pull that file before starting the worker:
+
+```bash
+mkdir -p /root/work
+rclone copyto "pikpak:LTX/queue/state.json" /root/work/state.json
+```
+
+`state.json` is not a video, so the worker does not download it with the queue. It is small and has no passwords.
 
 ## 1. System tools
 
@@ -120,4 +127,4 @@ test -f /root/work/state.json && echo history-ok
 test -d ~/.cache/kukkiri/weights/ltx-v1.2 && echo weights-ok
 ```
 
-If all four succeed, start the worker. Do not run `./install.sh` or `rclone config` again. If `rclone lsf` fails auth, repeat [Log in to PikPak](#2-log-in-to-pikpak-with-rclone). If the venv binary is missing, repeat [Clone and install](#3-clone-and-install-kukkiri). If `state.json` is missing, the queue is processed from scratch.
+If all four succeed, start the worker. Do not run `./install.sh` or `rclone config` again. If `rclone lsf` fails auth, repeat [Log in to PikPak](#2-log-in-to-pikpak-with-rclone). If the venv binary is missing, repeat [Clone and install](#3-clone-and-install-kukkiri). If `state.json` is missing, copy `pikpak:LTX/queue/state.json` to `/root/work/state.json` first. Without that file the queue is processed from scratch.

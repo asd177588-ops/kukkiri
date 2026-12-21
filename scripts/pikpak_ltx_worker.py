@@ -162,7 +162,8 @@ def exclude_filter_path(config: Config) -> Path:
 
 def write_exclude_filter(path: Path, rels: list[str]) -> None:
     """Write rclone rules. Excludes come first because the first match wins."""
-    lines = [f"- {rclone_exclude_pattern(rel)}" for rel in sorted(rels)]
+    lines = ["- /state.json"]
+    lines.extend(f"- {rclone_exclude_pattern(rel)}" for rel in sorted(rels))
     lines.extend(f"+ {pattern}" for pattern in INCLUDE_GLOBS)
     lines.append("- *")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -254,6 +255,18 @@ def save_state(path: Path, state: dict) -> None:
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(temporary, path)
+
+
+def publish_state(config: Config, runner) -> None:
+    """Overwrite ``state.json`` in the process queue so the next machine can pull it."""
+    if not config.state_path.is_file():
+        return
+    destination = remote_file(config.remote, config.source, config.state_path.name)
+    result = runner([config.rclone, "copyto", str(config.state_path), destination, *RCLONE_FAILFAST])
+    if result.returncode != 0:
+        log(f"state upload failed: {command_failure(result, 'rclone copyto failed')}")
+        return
+    log(f"uploaded state {destination}")
 
 
 def is_runnable(name: str) -> bool:
@@ -772,6 +785,7 @@ def run(config: Config, runner=None, sleep_fn=time.sleep) -> int:
             if job is None:
                 break
             process_job(config, runner, state, job)
+            publish_state(config, runner)
             processed = True
         if processed:
             if config.max_cycles is not None:
