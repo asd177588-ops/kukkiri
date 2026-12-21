@@ -9,11 +9,19 @@ at a time, using the free default model ``kiyo-v4`` (no license code). Finished
 files are copied to another PikPak folder. Idle polls wait ``--poll`` seconds
 (default 10). Queued files start immediately.
 
+``--state`` (default ``/root/work/state.json``) is the queue history. A restore
+that succeeds is recorded there and the local source file is deleted. After the
+restored file is uploaded, that local copy is deleted too. Later polls exclude
+the queue paths, so they are not downloaded from PikPak again.
+
 Setup (once), from the Vast machine:
 
     git clone https://github.com/asd177588-ops/kukkiri.git /root/kukkiri
     cd /root/kukkiri && ./install.sh
     python3 scripts/pikpak_ltx_worker.py --source INCOMING --dest DONE --kukkiri /root/kukkiri/.venv/bin/kukkiri
+
+If ``--kukkiri`` is missing, the worker uses this checkout's ``.venv/bin/kukkiri``
+when that file exists.
 
 ``--model kiyo-ltx-v1.2`` is optional and larger. It still does not need a paid
 license, but its weights use the LTX community license. Do not put a PikPak
@@ -23,12 +31,19 @@ password on the command line.
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import os
+import re
+import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 VIDEO_SUFFIXES = {
@@ -112,6 +127,83 @@ def output_rel(rel: str) -> str:
     return path.with_name(f"{path.stem}_restored.mp4").as_posix()
 
 
+def history_entry(state: dict, rel: str, size: int) -> dict | None:
+    """Return the history row when this queue path and size were already restored."""
+    entry = state.get("done", {}).get(rel)
+    if isinstance(entry, dict) and entry.get("size") == size:
+        return entry
+    return None
+
+
+def rclone_exclude_pattern(rel: str) -> str:
+    """Anchor one relative path for an rclone exclude rule."""
+    escaped = "".join("\\" + char if char in "*?[]\\" else char for char in rel)
+    return "/" + escaped
+
+
+def exclude_filter_path(config: Config) -> Path:
+    return config.state_path.with_name("processed.excludes")
+
+
+def write_exclude_filter(path: Path, rels: list[str]) -> None:
+    lines = [f"- {rclone_exclude_pattern(rel)}" for rel in sorted(rels)]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
+
+
+def remove_local_source(config: Config, rel: str, size: int) -> None:
+    """Delete a processed inbox file. A different size is left in place."""
+    local = config.local_input / rel
+    if not local.is_file():
+        return
+    try:
+        if local.stat().st_size != size:
+            return
+        local.unlink()
+    except OSError as exc:
+        log(f"could not remove local source {rel}: {exc}")
+        return
+    log(f"removed local source {rel}")
+
+
+def _remove_path(path: Path) -> bool:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+        return True
+    if path.is_dir():
+        shutil.rmtree(path)
+        return True
+    return False
+
+
+def remove_local_output(config: Config, restored: str) -> None:
+    """Delete an uploaded restore result and its temporary job files."""
+    if not restored or safe_rel(restored) is None:
+        return
+    out = config.local_output / restored
+    for path in (out, Path(str(out) + ".part"), Path(str(out) + ".kukkiri-job.lock"), Path(str(out) + ".kukkiri-job")):
+        try:
+            removed = _remove_path(path)
+        except OSError as exc:
+            log(f"could not remove {path.name}: {exc}")
+            continue
+        if removed:
+            log(f"removed local output {path.name}")
+
+
+def reclaim_uploaded(config: Config, state: dict) -> None:
+    """Free disk for queue files that are already restored and uploaded."""
+    if not config.dest:
+        return
+    for rel, entry in state.get("done", {}).items():
+        if not isinstance(entry, dict) or not entry.get("uploaded"):
+            continue
+        size = entry.get("size")
+        if isinstance(size, int) and size > 0:
+            remove_local_source(config, rel, size)
+        remove_local_output(config, str(entry.get("output") or ""))
+
+
 def load_state(path: Path) -> dict:
     empty = {"done": {}, "failed": {}}
     if not path.is_file():
@@ -137,15 +229,279 @@ def save_state(path: Path, state: dict) -> None:
     os.replace(temporary, path)
 
 
+def is_runnable(name: str) -> bool:
+    path = Path(name)
+    if path.is_file() and os.access(path, os.X_OK):
+        return True
+    return os.sep not in name and shutil.which(name) is not None
+
+
+def resolve_executable(requested: str, extra: list[Path] | None = None) -> str:
+    """Return the first runnable command among ``requested``, ``extra``, and ``PATH``."""
+    names: list[str] = []
+    if requested:
+        names.append(requested)
+    names.extend(str(path) for path in (extra or ()))
+    seen: set[str] = set()
+    for name in names:
+        if name in seen:
+            continue
+        seen.add(name)
+        path = Path(name)
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+        if os.sep not in name:
+            found = shutil.which(name)
+            if found:
+                return found
+    return requested
+
+
+def kukkiri_search_paths() -> list[Path]:
+    return [REPO_ROOT / ".venv" / "bin" / "kukkiri"]
+
+
+_PROGRESS_RE = re.compile(
+    r"^(?P<stage>preparing|remaster|remux|mosaic|cut|apply|download):\s+(?P<pct>\d+(?:\.\d+)?)%"
+)
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_RCLONE_STATS_RE = re.compile(
+    r"(?P<done>\d+(?:\.\d+)?\s*[KMGT]?i?B)\s*/\s*(?P<total>\d+(?:\.\d+)?\s*[KMGT]?i?B),"
+    r"\s*(?P<pct>\d+)%(?:,\s*(?P<speed>[^,]+))?(?:,\s*ETA\s*(?P<eta>\S+))?",
+    re.IGNORECASE,
+)
+
+
+def _show_restore_line(text: str) -> bool:
+    if _PROGRESS_RE.match(text):
+        return True
+    lowered = text.lower()
+    if "warning" in lowered or "warn(" in lowered or "/site-packages/" in text:
+        return False
+    return True
+
+
+class _ProgressEcho:
+    """Turn kukkiri's ``\\r`` progress updates into log lines while a restore runs."""
+
+    def __init__(self, on_line, clock=time.monotonic, min_interval: float = 10.0) -> None:
+        self._on_line = on_line
+        self._clock = clock
+        self._min_interval = min_interval
+        self._pending = ""
+        self._stage = ""
+        self._bucket: int | None = None
+        self._at = 0.0
+        self._latest = ""
+        self._logged_latest = False
+
+    def feed(self, chunk: str) -> None:
+        if not chunk:
+            return
+        self._pending += chunk
+        while True:
+            cuts = [i for i in (self._pending.find("\r"), self._pending.find("\n")) if i >= 0]
+            if not cuts:
+                return
+            cut = min(cuts)
+            segment = self._pending[:cut]
+            self._pending = self._pending[cut + 1:]
+            self._handle(segment)
+        held = " ".join(self._pending.split())
+        if held and _PROGRESS_RE.match(held):
+            pending = self._pending
+            self._pending = ""
+            self._handle(pending)
+
+    def finish(self) -> None:
+        if self._pending:
+            self._handle(self._pending)
+            self._pending = ""
+        if self._latest and not self._logged_latest:
+            self._on_line(self._latest)
+            self._logged_latest = True
+
+    def _handle(self, segment: str) -> None:
+        text = " ".join(segment.split())
+        if not text or not _show_restore_line(text):
+            return
+        match = _PROGRESS_RE.match(text)
+        if match is None:
+            self._flush_progress()
+            self._on_line(text)
+            return
+        stage = match.group("stage")
+        bucket = int(float(match.group("pct")))
+        if stage != self._stage:
+            self._flush_progress()
+        now = self._clock()
+        due = (
+            stage != self._stage
+            or bucket != self._bucket
+            or now - self._at >= self._min_interval
+        )
+        self._latest = text
+        self._logged_latest = False
+        if not due:
+            return
+        self._stage = stage
+        self._bucket = bucket
+        self._at = now
+        self._on_line(text)
+        self._logged_latest = True
+
+    def _flush_progress(self) -> None:
+        if self._latest and not self._logged_latest:
+            self._on_line(self._latest)
+        self._latest = ""
+        self._logged_latest = True
+
+
+def normalize_rclone_line(segment: str) -> str | None:
+    """Turn one rclone stats line into ``download: 12.0%, 10 MiB / 100 MiB``."""
+    text = " ".join(_ANSI_RE.sub("", segment).split())
+    if not text:
+        return None
+    match = _RCLONE_STATS_RE.search(text)
+    if match is None:
+        if "ERROR" in text or text.startswith("Failed"):
+            return text
+        return None
+    line = f"download: {float(match.group('pct')):.1f}%, {match.group('done')} / {match.group('total')}"
+    speed = (match.group("speed") or "").strip()
+    if speed and speed != "-":
+        line += f", {speed}"
+    eta = (match.group("eta") or "").strip()
+    if eta and eta != "-":
+        line += f", ETA {eta}"
+    return line
+
+
+class _RcloneStats:
+    """Keep rclone's one-line stats and forward them as download progress."""
+
+    def __init__(self, echo: _ProgressEcho) -> None:
+        self._echo = echo
+        self._pending = ""
+
+    def feed(self, chunk: str) -> None:
+        if not chunk:
+            return
+        self._pending += chunk
+        while True:
+            cuts = [i for i in (self._pending.find("\r"), self._pending.find("\n")) if i >= 0]
+            if not cuts:
+                self._hold_stats()
+                return
+            cut = min(cuts)
+            segment = self._pending[:cut]
+            self._pending = self._pending[cut + 1:]
+            self._forward(segment)
+
+    def finish(self) -> None:
+        if self._pending:
+            self._forward(self._pending)
+            self._pending = ""
+        self._echo.finish()
+
+    def _hold_stats(self) -> None:
+        line = normalize_rclone_line(self._pending)
+        if line is None or not line.startswith("download:"):
+            return
+        self._pending = ""
+        self._echo.feed("\r" + line)
+
+    def _forward(self, segment: str) -> None:
+        line = normalize_rclone_line(segment)
+        if line:
+            self._echo.feed(line + "\n")
+
+
+def _stream_pipe(pipe, collect: list[str], echo: _ProgressEcho | None) -> None:
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    try:
+        while True:
+            chunk = pipe.read(4096)
+            if not chunk:
+                break
+            text = decoder.decode(chunk)
+            collect.append(text)
+            if echo is not None:
+                echo.feed(text)
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            collect.append(tail)
+            if echo is not None:
+                echo.feed(tail)
+        if echo is not None:
+            echo.finish()
+    finally:
+        pipe.close()
+
+
+def _stream_echo(cmd: list[str]) -> _ProgressEcho | _RcloneStats | None:
+    if len(cmd) < 2:
+        return None
+    if cmd[1] == "restore":
+        return _ProgressEcho(log)
+    if Path(cmd[0]).name == "rclone" and cmd[1] == "copy":
+        return _RcloneStats(_ProgressEcho(log))
+    return None
+
+
 def subprocess_runner(cmd: list[str], env: dict | None = None, cwd: str | None = None) -> CmdResult:
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=cwd)
-    return CmdResult(proc.returncode, proc.stdout, proc.stderr)
+    echo = _stream_echo(cmd)
+    if echo is None:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=cwd)
+        except FileNotFoundError as exc:
+            missing = exc.filename or (cmd[0] if cmd else "command")
+            return CmdResult(127, "", f"command not found: {missing}")
+        return CmdResult(proc.returncode, proc.stdout, proc.stderr)
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env=env, cwd=cwd)
+    except FileNotFoundError as exc:
+        missing = exc.filename or (cmd[0] if cmd else "command")
+        return CmdResult(127, "", f"command not found: {missing}")
+    stdout_parts: list[str] = []
+    stderr_parts: list[str] = []
+    assert proc.stdout is not None and proc.stderr is not None
+    threads = [
+        threading.Thread(target=_stream_pipe, args=(proc.stdout, stdout_parts, None), daemon=True),
+        threading.Thread(target=_stream_pipe, args=(proc.stderr, stderr_parts, echo), daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    returncode = proc.wait()
+    for thread in threads:
+        thread.join()
+    return CmdResult(returncode, "".join(stdout_parts), "".join(stderr_parts))
 
 
-def sync_remote(config: Config, runner) -> dict[str, int]:
-    """Copy videos from PikPak, then return ``{relative path: size}`` for complete files."""
+def _manifest_from_lsjson(stdout: str) -> dict[str, int]:
+    manifest: dict[str, int] = {}
+    for item in json.loads(stdout or "[]"):
+        if not isinstance(item, dict) or item.get("IsDir"):
+            continue
+        rel = safe_rel(str(item.get("Path") or ""))
+        if rel is None or not is_video(rel):
+            continue
+        size = int(item.get("Size") or 0)
+        if size > 0:
+            manifest[rel] = size
+    return manifest
+
+
+def sync_remote(config: Config, runner, state: dict) -> dict[str, int]:
+    """Copy new videos from PikPak. History entries are not downloaded again."""
     spec = remote_spec(config.remote, config.source)
     config.local_input.mkdir(parents=True, exist_ok=True)
+    listed = runner([config.rclone, "lsjson", spec, "--recursive", "--files-only"])
+    if listed.returncode != 0:
+        detail = (listed.stderr or listed.stdout or "rclone lsjson failed").strip()
+        raise RuntimeError(detail[:500])
+    manifest = _manifest_from_lsjson(listed.stdout)
+    skip = [rel for rel, size in manifest.items() if history_entry(state, rel, size)]
     copy_cmd = [
         config.rclone,
         "copy",
@@ -159,41 +515,39 @@ def sync_remote(config: Config, runner) -> dict[str, int]:
         "10",
         "--transfers",
         "4",
+        "--stats",
+        "10s",
+        "--stats-one-line",
+        "--stats-log-level",
+        "NOTICE",
     ]
+    fresh = [(rel, size) for rel, size in manifest.items() if rel not in set(skip)]
+    if fresh:
+        total = sum(size for _rel, size in fresh)
+        log(f"download {len(fresh)} file(s), {total / 1e6:.0f} MB")
+    if skip:
+        filter_path = exclude_filter_path(config)
+        write_exclude_filter(filter_path, skip)
+        copy_cmd.extend(["--filter-from", str(filter_path)])
     for pattern in INCLUDE_GLOBS:
         copy_cmd.extend(["--include", pattern])
     copied = runner(copy_cmd)
     if copied.returncode != 0:
         detail = (copied.stderr or copied.stdout or "rclone copy failed").strip()
         raise RuntimeError(detail[:500])
-    listed = runner([config.rclone, "lsjson", spec, "--recursive", "--files-only"])
-    if listed.returncode != 0:
-        detail = (listed.stderr or listed.stdout or "rclone lsjson failed").strip()
-        raise RuntimeError(detail[:500])
-    manifest: dict[str, int] = {}
-    for item in json.loads(listed.stdout or "[]"):
-        if not isinstance(item, dict) or item.get("IsDir"):
-            continue
-        rel = safe_rel(str(item.get("Path") or ""))
-        if rel is None or not is_video(rel):
-            continue
-        size = int(item.get("Size") or 0)
-        if size > 0:
-            manifest[rel] = size
+    for rel in skip:
+        remove_local_source(config, rel, manifest[rel])
     return manifest
 
 
 def claim_next(config: Config, manifest: dict[str, int], state: dict) -> Job | None:
-    """Pick one fully downloaded video that still needs restore or upload."""
+    """Pick one video that still needs restore or upload. History skips finished paths."""
     for rel in sorted(manifest):
         size = manifest[rel]
         if safe_rel(rel) is None or not is_video(rel) or size <= 0:
             continue
-        local = config.local_input / rel
-        if not local.is_file() or local.stat().st_size != size:
-            continue
-        done = state["done"].get(rel)
-        if isinstance(done, dict) and done.get("size") == size:
+        done = history_entry(state, rel, size)
+        if done is not None:
             if not config.dest or done.get("uploaded"):
                 continue
             attempts = int(done.get("upload_attempts") or 0)
@@ -202,12 +556,23 @@ def claim_next(config: Config, manifest: dict[str, int], state: dict) -> Job | N
             out = config.local_output / str(done.get("output") or "")
             if out.is_file() and out.stat().st_size > 0:
                 return Job(rel, size, "upload")
+            continue
+        local = config.local_input / rel
+        if not local.is_file() or local.stat().st_size != size:
+            continue
         failed = state["failed"].get(rel)
         if isinstance(failed, dict) and failed.get("size") == size:
             if int(failed.get("attempts") or 0) >= config.max_attempts:
                 continue
         return Job(rel, size, "restore")
     return None
+
+
+def _failure_detail(result: CmdResult) -> str:
+    raw = result.stderr or result.stdout or "kukkiri restore failed"
+    lines = [" ".join(line.split()) for line in raw.replace("\r", "\n").splitlines()]
+    text = "\n".join(line for line in lines if line) or "kukkiri restore failed"
+    return text[-300:]
 
 
 def _record_failure(state: dict, rel: str, size: int) -> None:
@@ -240,6 +605,7 @@ def _upload(config: Config, runner, state: dict, rel: str) -> bool:
     done["uploaded"] = True
     save_state(config.state_path, state)
     log(f"uploaded {rel}")
+    reclaim_uploaded(config, state)
     return True
 
 
@@ -269,8 +635,8 @@ def _restore(config: Config, runner, state: dict, job: Job) -> bool:
         _record_failure(state, job.rel, job.size)
         save_state(config.state_path, state)
         attempts = state["failed"][job.rel]["attempts"]
-        detail = (result.stderr or result.stdout or "kukkiri restore failed").strip()
-        log(f"restore failed {job.rel} attempts={attempts}: {detail[:300]}")
+        detail = _failure_detail(result)
+        log(f"restore failed {job.rel} attempts={attempts}: {detail}")
         return False
     state["failed"].pop(job.rel, None)
     state["done"][job.rel] = {
@@ -281,6 +647,7 @@ def _restore(config: Config, runner, state: dict, job: Job) -> bool:
     }
     save_state(config.state_path, state)
     log(f"restored {job.rel}")
+    remove_local_source(config, job.rel, job.size)
     if config.dest:
         return _upload(config, runner, state, job.rel)
     return True
@@ -299,10 +666,12 @@ def run(config: Config, runner=None, sleep_fn=time.sleep) -> int:
     config.local_input.mkdir(parents=True, exist_ok=True)
     config.local_output.mkdir(parents=True, exist_ok=True)
     state = load_state(config.state_path)
+    log(f"history {config.state_path} processed={len(state['done'])}")
     idle_rounds = 0
     while True:
+        reclaim_uploaded(config, state)
         try:
-            manifest = sync_remote(config, runner)
+            manifest = sync_remote(config, runner, state)
         except Exception as exc:
             log(f"sync failed: {exc}")
             manifest = {}
@@ -331,7 +700,11 @@ def parse_args(argv: list[str] | None = None) -> Config:
     parser.add_argument("--dest", default=os.environ.get("PIKPAK_DEST", ""), help="PikPak folder for finished videos")
     parser.add_argument("--local-input", default=os.environ.get("LOCAL_INPUT", "/root/work/input"))
     parser.add_argument("--local-output", default=os.environ.get("LOCAL_OUTPUT", "/root/work/output"))
-    parser.add_argument("--state", default=os.environ.get("STATE_PATH", "/root/work/state.json"))
+    parser.add_argument(
+        "--state",
+        default=os.environ.get("STATE_PATH", "/root/work/state.json"),
+        help="JSON history of processed queue files",
+    )
     parser.add_argument("--kukkiri", default=os.environ.get("KUKKIRI_BIN", "kukkiri"))
     parser.add_argument("--model", default=os.environ.get("KUKKIRI_MODEL", "kiyo-v4"))
     parser.add_argument("--weights", default=os.environ.get("KUKKIRI_WEIGHTS", ""), help="Kukkiri weights directory")
@@ -368,6 +741,14 @@ def parse_args(argv: list[str] | None = None) -> Config:
 
 def main(argv: list[str] | None = None) -> int:
     config = parse_args(argv)
+    requested = config.kukkiri
+    resolved = resolve_executable(requested, kukkiri_search_paths())
+    if resolved != requested and not is_runnable(requested):
+        log(f"kukkiri binary {requested} not found; using {resolved}")
+    config.kukkiri = resolved
+    if not is_runnable(config.kukkiri):
+        log(f"kukkiri binary not found: {requested}")
+        return 1
     try:
         return run(config)
     except KeyboardInterrupt:

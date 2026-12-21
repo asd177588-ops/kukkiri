@@ -15,28 +15,52 @@ import pikpak_ltx_worker as worker
 
 
 class FakeRclone:
-    def __init__(self, remote, fail_jasna=0, fail_uploads=0, truncate=None):
+    def __init__(self, remote, fail_restore=0, fail_uploads=0, truncate=None):
         self.remote = dict(remote)
-        self.fail_jasna = fail_jasna
+        self.fail_restore = fail_restore
         self.fail_uploads = fail_uploads
         self.truncate = set(truncate or ())
-        self.jasna_calls = []
+        self.restore_calls = []
         self.uploads = []
         self.envs = []
+        self.commands = []
 
     def __call__(self, cmd, env=None, cwd=None):
         self.envs.append(env)
+        self.commands.append(list(cmd))
         if Path(cmd[0]).name == "rclone":
             return self._rclone(cmd)
-        return self._jasna(cmd)
+        return self._restore(cmd)
+
+    def _excluded(self, cmd) -> set[str]:
+        if "--filter-from" not in cmd:
+            return set()
+        path = Path(cmd[cmd.index("--filter-from") + 1])
+        found = set()
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.startswith("- /"):
+                continue
+            pattern = line[3:]
+            chars = []
+            index = 0
+            while index < len(pattern):
+                if pattern[index] == "\\" and index + 1 < len(pattern):
+                    chars.append(pattern[index + 1])
+                    index += 2
+                else:
+                    chars.append(pattern[index])
+                    index += 1
+            found.add("".join(chars))
+        return found
 
     def _rclone(self, cmd):
         op = cmd[1]
         if op == "copy":
             dest = Path(cmd[3])
             dest.mkdir(parents=True, exist_ok=True)
+            excluded = self._excluded(cmd)
             for rel, data in self.remote.items():
-                if worker.safe_rel(rel) is None or not worker.is_video(rel):
+                if rel in excluded or worker.safe_rel(rel) is None or not worker.is_video(rel):
                     continue
                 target = dest / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -58,15 +82,15 @@ class FakeRclone:
             return worker.CmdResult(0)
         return worker.CmdResult(1, "", f"unknown rclone op {op}")
 
-    def _jasna(self, cmd):
-        self.jasna_calls.append(cmd)
+    def _restore(self, cmd):
+        self.restore_calls.append(cmd)
         flag = "--output" if "--output" in cmd else "-o"
         out = Path(cmd[cmd.index(flag) + 1])
         out.parent.mkdir(parents=True, exist_ok=True)
-        if self.fail_jasna > 0:
-            self.fail_jasna -= 1
+        if self.fail_restore > 0:
+            self.fail_restore -= 1
             out.write_bytes(b"partial")
-            return worker.CmdResult(1, "", "jasna failed")
+            return worker.CmdResult(1, "", "restore failed")
         out.write_bytes(b"restored-video")
         return worker.CmdResult(0)
 
@@ -105,10 +129,8 @@ class WorkerTest(unittest.TestCase):
         fake = FakeRclone(remote)
         config = self.config(weights="/root/kukkiri-weights")
         self.assertEqual(worker.run(config, fake, self.sleeps.append), 0)
-        self.assertEqual(len(fake.jasna_calls), 2)
-        for call in fake.jasna_calls:
-            joined = " ".join(call)
-            self.assertNotIn("JASNA_LICENSE_CODE", joined)
+        self.assertEqual(len(fake.restore_calls), 2)
+        for call in fake.restore_calls:
             self.assertEqual(call[1], "restore")
             self.assertIn("-o", call)
             self.assertEqual(call[call.index("--model") + 1], "kiyo-v4")
@@ -117,43 +139,101 @@ class WorkerTest(unittest.TestCase):
             sorted(remote_path for _local, remote_path in fake.uploads),
             ["pikpak:done/clip_restored.mp4", "pikpak:done/nested/clip_restored.mp4"],
         )
-        self.assertTrue((self.root / "output" / "clip_restored.mp4").is_file())
+        self.assertFalse((self.root / "output" / "clip_restored.mp4").exists())
+        self.assertFalse((config.local_input / "clip.mp4").exists())
+        self.assertFalse((config.local_input / "nested" / "clip.mkv").exists())
         self.assertFalse(self.sleeps)
         state = json.loads(config.state_path.read_text(encoding="utf-8"))
         self.assertTrue(state["done"]["clip.mp4"]["uploaded"])
         again = FakeRclone(remote)
         self.assertEqual(worker.run(config, again, self.sleeps.append), 0)
-        self.assertEqual(again.jasna_calls, [])
+        self.assertEqual(again.restore_calls, [])
         self.assertEqual(again.uploads, [])
+        copy = next(cmd for cmd in again.commands if cmd[1] == "copy")
+        self.assertIn("--filter-from", copy)
+        rules = Path(copy[copy.index("--filter-from") + 1]).read_text(encoding="utf-8")
+        self.assertIn("- /clip.mp4", rules)
+        self.assertIn("- /nested/clip.mkv", rules)
+        self.assertFalse((config.local_input / "clip.mp4").exists())
 
     def test_skips_partial_download_and_unsafe_path(self):
         remote = {"partial.mp4": b"0123456789", "../escape.mp4": b"nope"}
         fake = FakeRclone(remote, truncate={"partial.mp4"})
         config = self.config()
         worker.run(config, fake, self.sleeps.append)
-        self.assertEqual(fake.jasna_calls, [])
+        self.assertEqual(fake.restore_calls, [])
         self.assertEqual(fake.uploads, [])
         self.assertFalse((self.root.parent / "escape.mp4").exists())
 
     def test_retries_restore_then_stops(self):
-        fake = FakeRclone({"clip.mp4": b"video-bytes"}, fail_jasna=5)
+        fake = FakeRclone({"clip.mp4": b"video-bytes"}, fail_restore=5)
         config = self.config()
         worker.run(config, fake, self.sleeps.append)
-        self.assertEqual(len(fake.jasna_calls), 2)
+        self.assertEqual(len(fake.restore_calls), 2)
         self.assertEqual(fake.uploads, [])
         self.assertFalse((self.root / "output" / "clip_restored.mp4").exists())
         state = json.loads(config.state_path.read_text(encoding="utf-8"))
         self.assertEqual(state["failed"]["clip.mp4"]["attempts"], 2)
         self.assertNotIn("clip.mp4", state["done"])
+        self.assertTrue((config.local_input / "clip.mp4").is_file())
 
     def test_upload_failure_retries_without_another_restore(self):
         fake = FakeRclone({"clip.mp4": b"video-bytes"}, fail_uploads=1)
         config = self.config()
         worker.run(config, fake, self.sleeps.append)
-        self.assertEqual(len(fake.jasna_calls), 1)
+        self.assertEqual(len(fake.restore_calls), 1)
         self.assertEqual(len(fake.uploads), 1)
         state = json.loads(config.state_path.read_text(encoding="utf-8"))
         self.assertTrue(state["done"]["clip.mp4"]["uploaded"])
+        self.assertFalse((config.local_input / "clip.mp4").exists())
+
+    def test_reclaims_uploaded_copies_left_on_disk(self):
+        config = self.config()
+        config.local_input.mkdir(parents=True)
+        config.local_output.mkdir(parents=True)
+        source = config.local_input / "clip.mp4"
+        output = config.local_output / "clip_restored.mp4"
+        source.write_bytes(b"video-bytes")
+        output.write_bytes(b"restored-video")
+        job = Path(str(output) + ".kukkiri-job")
+        job.mkdir()
+        (job / "part000.h264").write_bytes(b"part")
+        worker.save_state(config.state_path, {
+            "done": {
+                "clip.mp4": {
+                    "size": len(b"video-bytes"),
+                    "output": "clip_restored.mp4",
+                    "uploaded": True,
+                    "upload_attempts": 0,
+                }
+            },
+            "failed": {},
+        })
+        fake = FakeRclone({"clip.mp4": b"video-bytes"})
+        self.assertEqual(worker.run(config, fake, self.sleeps.append), 0)
+        self.assertEqual(fake.restore_calls, [])
+        self.assertEqual(fake.uploads, [])
+        self.assertFalse(source.exists())
+        self.assertFalse(output.exists())
+        self.assertFalse(job.exists())
+
+    def test_history_skips_redownload_and_accepts_a_new_file(self):
+        remote = {"clip.mp4": b"video-bytes", "weird[name].mp4": b"weird-bytes"}
+        config = self.config()
+        self.assertEqual(worker.run(config, FakeRclone(remote), self.sleeps.append), 0)
+        self.assertFalse((config.local_input / "clip.mp4").exists())
+        remote["new.mp4"] = b"new-bytes"
+        again = FakeRclone(remote)
+        self.assertEqual(worker.run(config, again, self.sleeps.append), 0)
+        self.assertEqual(len(again.restore_calls), 1)
+        self.assertTrue(str(again.restore_calls[0][2]).endswith("new.mp4"))
+        self.assertFalse((config.local_input / "clip.mp4").exists())
+        self.assertFalse((config.local_input / "new.mp4").exists())
+        copy = next(cmd for cmd in again.commands if cmd[1] == "copy")
+        rules = Path(copy[copy.index("--filter-from") + 1]).read_text(encoding="utf-8")
+        self.assertIn("- /clip.mp4", rules)
+        self.assertIn("- /weird\\[name\\].mp4", rules)
+        self.assertNotIn("new.mp4", rules)
 
     def test_idle_poll_sleeps_only_when_empty(self):
         fake = FakeRclone({})
@@ -165,7 +245,7 @@ class WorkerTest(unittest.TestCase):
         fake = FakeRclone({"clip.mp4": b"video-bytes"})
         config = self.config(dest="")
         worker.run(config, fake, self.sleeps.append)
-        self.assertEqual(len(fake.jasna_calls), 1)
+        self.assertEqual(len(fake.restore_calls), 1)
         self.assertEqual(fake.uploads, [])
         state = json.loads(config.state_path.read_text(encoding="utf-8"))
         self.assertTrue(state["done"]["clip.mp4"]["uploaded"])
@@ -177,6 +257,116 @@ class WorkerTest(unittest.TestCase):
         self.assertIsNone(worker.safe_rel("/tmp/x.mp4"))
         with self.assertRaises(ValueError):
             worker.remote_spec("pikpak:incoming", "folder")
+
+    def test_resolve_executable_uses_fallback_when_requested_is_missing(self):
+        missing = self.root / "missing" / "kukkiri"
+        fallback = self.root / "venv" / "bin" / "kukkiri"
+        fallback.parent.mkdir(parents=True)
+        fallback.write_text("#!/bin/sh\n", encoding="utf-8")
+        fallback.chmod(0o755)
+        self.assertEqual(worker.resolve_executable(str(missing), [fallback]), str(fallback))
+        self.assertFalse(worker.is_runnable(str(missing)))
+        self.assertTrue(worker.is_runnable(str(fallback)))
+        self.assertEqual(worker.resolve_executable(str(fallback), [self.root / "other"]), str(fallback))
+
+    def test_progress_lines_follow_carriage_returns(self):
+        clock = {"now": 0.0}
+        printed = []
+        echo = worker._ProgressEcho(printed.append, clock=lambda: clock["now"], min_interval=10)
+        echo.feed("UserWarning: ignore this\n")
+        echo.feed("check: mosaic on 74.6% of keyframes\n")
+        echo.feed("\rpreparing:   0.0%   \rpreparing:   0.4%   \r")
+        clock["now"] = 10
+        echo.feed("\rpreparing:   0.6%   \r")
+        echo.feed("\rremaster:  12.0%, 8.0 min left, 6 fps   \r")
+        echo.finish()
+        self.assertEqual(
+            printed,
+            [
+                "check: mosaic on 74.6% of keyframes",
+                "preparing: 0.0%",
+                "preparing: 0.6%",
+                "remaster: 12.0%, 8.0 min left, 6 fps",
+            ],
+        )
+
+    def test_download_progress_is_throttled(self):
+        clock = {"now": 0.0}
+        printed = []
+        echo = worker._ProgressEcho(printed.append, clock=lambda: clock["now"], min_interval=10)
+        echo.feed("\rdownload:   0.4%   \rdownload:   1.0%   \r")
+        echo.finish()
+        self.assertEqual(printed, ["download: 0.4%", "download: 1.0%"])
+
+    def test_rclone_stats_become_download_lines(self):
+        printed = []
+        stats = worker._RcloneStats(worker._ProgressEcho(printed.append, min_interval=0))
+        stats.feed(
+            "2026/12/21 15:09:16 NOTICE: 8 MiB / 20 MiB, 40%, 4 MiB/s, ETA 3s\r"
+            "NOTICE: file.mp4: Copied (new)\n"
+            "ERROR: pikpak: listing failed\n"
+        )
+        stats.finish()
+        self.assertEqual(
+            printed,
+            ["download: 40.0%, 8 MiB / 20 MiB, 4 MiB/s, ETA 3s", "ERROR: pikpak: listing failed"],
+        )
+        sample = "2026/12/21 15:09:16 NOTICE:         8 MiB / 8 MiB, 100%, 0 B/s, ETA -"
+        self.assertEqual(
+            worker.normalize_rclone_line(sample),
+            "download: 100.0%, 8 MiB / 8 MiB, 0 B/s",
+        )
+
+    def test_rclone_copy_streams_stats(self):
+        import contextlib
+        import io
+
+        script = self.root / "rclone"
+        script.write_text(
+            "#!/bin/sh\n"
+            "printf '%b' 'NOTICE: 1 MiB / 4 MiB, 25%, 1 MiB/s, ETA 3s\\rNOTICE: 4 MiB / 4 MiB, 100%, 1 MiB/s, ETA -\\n' >&2\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        shown = io.StringIO()
+        with contextlib.redirect_stdout(shown):
+            result = worker.subprocess_runner([str(script), "copy", "remote:", "local"])
+        self.assertEqual(result.returncode, 0)
+        text = shown.getvalue()
+        self.assertIn("download: 25.0%, 1 MiB / 4 MiB, 1 MiB/s, ETA 3s", text)
+        self.assertIn("download: 100.0%, 4 MiB / 4 MiB, 1 MiB/s", text)
+
+    def test_restore_streams_progress(self):
+        import contextlib
+        import io
+
+        script = self.root / "fake-kukkiri"
+        script.write_text(
+            "#!/bin/sh\n"
+            "printf '%b' 'check: ready\\n\\rpreparing:   0.0%   \\rremaster:   3.0%, 1.0 min left   \\n' >&2\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        hidden = io.StringIO()
+        with contextlib.redirect_stdout(hidden):
+            quiet = worker.subprocess_runner([str(script), "check"])
+        self.assertEqual(quiet.returncode, 0)
+        self.assertNotIn("remaster:", hidden.getvalue())
+        shown = io.StringIO()
+        with contextlib.redirect_stdout(shown):
+            result = worker.subprocess_runner([str(script), "restore"])
+        self.assertEqual(result.returncode, 0)
+        text = shown.getvalue()
+        self.assertIn("check: ready", text)
+        self.assertIn("preparing: 0.0%", text)
+        self.assertIn("remaster: 3.0%, 1.0 min left", text)
+
+    def test_missing_command_is_a_result_not_a_crash(self):
+        result = worker.subprocess_runner([str(self.root / "no-such-kukkiri"), "restore"])
+        self.assertEqual(result.returncode, 127)
+        self.assertIn("command not found", result.stderr)
 
     def test_parse_args_requires_source(self):
         with self.assertRaises(SystemExit):
