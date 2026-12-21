@@ -120,7 +120,7 @@ python3 scripts/pikpak_ltx_worker.py \
 - A file with no mosaic, or one that fails restore 3 times, is recorded as skipped and deleted too.
 - Logs from this process are the terminal you started it in. kukkiri's own log is `~/.cache/kukkiri/logs/kukkiri-*.log`.
 - `remaster: 2.2%` means 2.2% of the frames have been written. Time follows how many frames have mosaic, and 4K is slower than 1080p.
-- A failed or stalled rclone command is logged and the next poll continues. Files already on disk are still restored.
+- A failed or stalled rclone command is logged and the next poll continues. Files already on disk are still restored. A quiet upload is stopped with SIGTERM first, so an unfinished PikPak ticket can be cancelled. A rename to `name(1)` before the bytes move waits 2 minutes and does not use an upload attempt.
 
 Stop it with Ctrl+C in that terminal. That interrupts the video that is restoring. Start the same command again afterwards. kukkiri resumes a long restore from the last finished part when the output path is unchanged.
 

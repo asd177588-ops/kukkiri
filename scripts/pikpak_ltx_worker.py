@@ -70,6 +70,12 @@ RCLONE_FAILFAST = (
 RCLONE_STALL_S = 45.0
 # copyto prints nothing until --stats is set, so a large upload used to be killed at 45s.
 RCLONE_UPLOAD_STALL_S = 15 * 60
+# SIGTERM first so rclone can cancel the PikPak ticket. SIGKILL leaves an invisible placeholder.
+STALL_STOP_GRACE_S = 2.0
+UPLOAD_STOP_GRACE_S = 15.0
+UPLOAD_FAIL_BACKOFF_S = 30.0
+# A name mismatch returns in about a second. Do not retry it on the next poll.
+UPLOAD_NAME_BACKOFF_S = 120.0
 _NAME_MISMATCH_RE = re.compile(
     r'uploaded file name mismatch: expected "(?P<expected>[^"]+)", got "(?P<got>[^"]+)"'
 )
@@ -628,28 +634,49 @@ def subprocess_runner(cmd: list[str], env: dict | None = None, cwd: str | None =
     ]
     for thread in threads:
         thread.start()
-    returncode = proc.wait() if limit is None else _wait_or_stall(proc, activity, limit, stderr_parts)
+    grace = UPLOAD_STOP_GRACE_S if is_upload else STALL_STOP_GRACE_S
+    returncode = proc.wait() if limit is None else _wait_or_stall(proc, activity, limit, stderr_parts, grace)
     for thread in threads:
         thread.join(timeout=2)
     return CmdResult(returncode, "".join(stdout_parts), "".join(stderr_parts))
 
 
-def _wait_or_stall(proc: subprocess.Popen, activity: list[float], stall_s: float, stderr_parts: list[str]) -> int:
-    """Return when the process exits. Kill it when it goes silent."""
+def _stop_process_group(proc: subprocess.Popen, grace_s: float) -> None:
+    """Ask rclone to exit, then kill it. A hard kill skips PikPak's upload cancel."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + grace_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(0.05)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _wait_or_stall(
+    proc: subprocess.Popen,
+    activity: list[float],
+    stall_s: float,
+    stderr_parts: list[str],
+    grace_s: float = STALL_STOP_GRACE_S,
+) -> int:
+    """Return when the process exits. Stop it when it goes silent."""
     while True:
         code = proc.poll()
         if code is not None:
             return code
         if time.monotonic() - activity[0] > stall_s:
             stderr_parts.append(f"\nrclone stalled for {stall_s:g}s\n")
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
+            _stop_process_group(proc, grace_s)
             return 124
         time.sleep(0.05)
 
@@ -875,6 +902,14 @@ def _upload(config: Config, runner, state: dict, rel: str) -> bool:
     if result.returncode != 0 and _upload_landed(config, runner, destination, local_size, detail):
         _finish_upload(config, state, rel)
         return True
+    if result.returncode != 0 and _NAME_MISMATCH_RE.search(detail):
+        # PikPak renamed the ticket before any bytes moved. An incomplete
+        # placeholder with the real name is invisible to rclone ls, so counting
+        # this burns the attempt budget in a few seconds and never uploads.
+        done["uploaded"] = False
+        log(f"upload renamed by pikpak {rel}; retry later without using an attempt: {detail[:300]}")
+        commit_entries(config, state, {rel})
+        return False
     if result.returncode != 0:
         done["uploaded"] = False
         done["upload_attempts"] = int(done.get("upload_attempts") or 0) + 1
@@ -981,12 +1016,24 @@ def pending_upload_rels(config: Config, state: dict) -> list[str]:
     return sorted(found)
 
 
+def waiting_upload_count(config: Config, state: dict) -> int:
+    """Local restored files that are not on PikPak yet, including ones past the attempt cap."""
+    count = 0
+    for _rel, done in state.get("done", {}).items():
+        if not isinstance(done, dict) or done.get("uploaded") or done.get("skipped"):
+            continue
+        out = config.local_output / str(done.get("output") or "")
+        if out.is_file() and out.stat().st_size > 0:
+            count += 1
+    return count
+
+
 def restore_allowed(config: Config, state: dict) -> bool:
     """False when finished files or low disk should stop another restore."""
     for rel in local_manifest(config):
         if restore_in_progress(config, rel) or state.get("inflight") == rel:
             return True
-    if len(pending_upload_rels(config, state)) >= PENDING_UPLOAD_LIMIT:
+    if waiting_upload_count(config, state) >= PENDING_UPLOAD_LIMIT:
         return False
     try:
         free = shutil.disk_usage(config.local_output).free
@@ -1012,7 +1059,7 @@ def run_restore(config: Config, runner, sleep_fn) -> int:
     while True:
         state = load_state(config.state_path)
         if not restore_allowed(config, state):
-            log(f"restore paused: {len(pending_upload_rels(config, state))} upload(s) waiting or disk is low")
+            log(f"restore paused: {waiting_upload_count(config, state)} upload(s) waiting or disk is low")
             idle_rounds, stopped = _idle(config, sleep_fn, idle_rounds)
             if stopped:
                 return 0
@@ -1047,7 +1094,16 @@ def run_transfer(config: Config, runner, sleep_fn) -> int:
         uploads = pending_upload_rels(config, state)
         copied = 0
         if uploads:
-            _upload(config, runner, state, uploads[0])
+            rel = uploads[0]
+            before = int(state["done"][rel].get("upload_attempts") or 0)
+            uploaded = _upload(config, runner, state, rel)
+            if not uploaded:
+                fresh = load_state(config.state_path)
+                entry = fresh.get("done", {}).get(rel, {})
+                after = int(entry.get("upload_attempts") or 0) if isinstance(entry, dict) else before
+                wait = UPLOAD_NAME_BACKOFF_S if after == before else UPLOAD_FAIL_BACKOFF_S
+                log(f"upload backoff {wait:g}s for {rel}")
+                sleep_fn(wait)
         else:
             try:
                 _manifest, copied = sync_remote(config, runner, state, only_one=True)
