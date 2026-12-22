@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import sys
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -479,6 +480,37 @@ def _fp16_attention(module: torch.nn.Module) -> None:
                 setattr(m, name, half(getattr(m, name)))
 
 
+ATTENTION_SLICE = 512
+
+
+def _needs_sliced_attention(device: torch.device, dtype: torch.dtype) -> bool:
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    x = torch.zeros(1, 1, 8, 64, device=device, dtype=dtype)
+    try:
+        with warnings.catch_warnings(), sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]):
+            warnings.simplefilter("ignore")
+            torch.nn.functional.scaled_dot_product_attention(x, x, x)
+    except RuntimeError as e:
+        return "No available kernel" in str(e)
+    return False
+
+
+def _sliced_attention(module: torch.nn.Module) -> None:
+
+    def sliced(fn):
+        def call(q, k, v, heads):
+            if q.shape[1] <= ATTENTION_SLICE:
+                return fn(q, k, v, heads)
+            return torch.cat([fn(part, k, v, heads) for part in q.split(ATTENTION_SLICE, dim=1)], dim=1)
+
+        return call
+
+    for m in module.modules():
+        if callable(getattr(m, "attention_function", None)):
+            m.attention_function = sliced(m.attention_function)
+
+
 def _kitchen_attention(module: torch.nn.Module) -> bool:
     try:
         import comfy_kitchen
@@ -558,6 +590,9 @@ class LtxRestorer:
         if older:
             _fp16_attention(self.model)
             _fp16_vae(self.encoder, self.decoder)
+        elif self.device.type == "cuda" and _needs_sliced_attention(self.device, self.dtype):
+            _sliced_attention(self.model)
+            logger.info("kiyo-ltx: no memory-efficient attention on this GPU, computing it in slices (slower)")
         if not older and os.environ.get("KUKKIRI_LTX_KITCHEN", "1") != "0" and _kitchen_attention(self.model):
             logger.info("kiyo-ltx: self-attention on comfy-kitchen's int8 kernel")
         if compile:

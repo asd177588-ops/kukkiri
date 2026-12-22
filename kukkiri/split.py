@@ -629,7 +629,7 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
         if mux is None:
             raise RuntimeError("nothing to join")
         mux.stdin.flush()
-    except BaseException:
+    except BaseException as e:
         stop.set()
         started.set()
         with plock:
@@ -648,7 +648,10 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
             if t.is_alive():
                 t.join()
         if mux is not None:
+            why = mux.failure()
             mux.kill(resumable=True)
+            if why and isinstance(e, OSError):
+                raise RuntimeError(f"{why}. The finished parts are kept: start it again to go on from them") from e
         raise
     if progress:
         progress(ProgressEvent(99.0, "remux", total_out, total_out, 5.0))

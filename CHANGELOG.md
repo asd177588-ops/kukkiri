@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.19.4
+
+### New
+
+- The app keeps its list of videos when it is closed: the next time it opens, the list is back with what is finished, stopped or failed, and Start goes on with the rest. The arrow on **Remove** has **Remove finished videos**
+
+### Fixes
+
+- The Advanced settings scroll when the window is too short for them, as on small or high-DPI screens, instead of being cut off, and the mouse wheel no longer changes a setting by accident ([#84](https://github.com/treehog2/kukkiri/pull/84), thanks to @shouchidazhugan-crypto)
+- kiyo-ltx needs far less GPU memory on AMD GPUs without a memory-efficient attention in PyTorch ([#72](https://github.com/treehog2/kukkiri/issues/72))
+- When the finished file comes out without its video track, the restored video is kept and the error says where ([#71](https://github.com/treehog2/kukkiri/issues/71))
+- When a long video restored in parts stops because its output cannot be written, the error says why, and that starting it again goes on from the finished parts ([#78](https://github.com/treehog2/kukkiri/issues/78))
+
 ## 0.19.3
 
 ### Fixes

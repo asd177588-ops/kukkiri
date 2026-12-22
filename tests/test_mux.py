@@ -168,6 +168,18 @@ def test_a_failed_final_pass_keeps_the_restore(tmp_path):
     assert out == ["video", "audio"]
 
 
+def test_a_final_pass_that_loses_the_video_keeps_the_restore(tmp_path):
+    src = _source(tmp_path / "src.mp4", 3, ["-c:a", "aac"])
+    fake = tmp_path / "ffmpeg.sh"
+    fake.write_text(f'#!/bin/sh\nfor out; do :; done\nexec ffmpeg -v error -y -i "{src}" -vn -c copy "$out"\n')
+    fake.chmod(0o755)
+    m = LiveMuxer(src, tmp_path / "o.mp4", 25.0, 3.0, ffmpeg=str(fake))
+    m.stdin.write(_raw(src, tmp_path / "v.h264"))
+    with pytest.raises(RuntimeError, match="no video track.*unfinished"):
+        m.close()
+    assert (tmp_path / "o.unfinished.mp4").exists() and not (tmp_path / "o.mp4").exists()
+
+
 def test_an_hevc_restore_plays_while_written_and_is_tagged_for_apple(tmp_path):
     from kukkiri.mux import partial_path
 

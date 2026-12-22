@@ -268,6 +268,35 @@ def test_a_resumed_job_writes_the_same_live_set_again(tmp_path, monkeypatch):
     assert "#EXT-X-TARGETDURATION:4\n" in playlist
 
 
+def test_a_writer_that_stops_is_named_and_the_parts_are_kept(tmp_path, monkeypatch):
+    import json
+    import subprocess
+
+    import kukkiri.device as device
+    import kukkiri.split as split
+    import kukkiri.video_io_gpu as video_io_gpu
+
+    monkeypatch.setattr(device, "nvidia", lambda: True)
+    monkeypatch.setattr(device, "nv_video", lambda: True)
+    monkeypatch.setattr(video_io_gpu, "gpu_readable_source", lambda src, *a, **k: src)
+    ff = ["ffmpeg", "-y", "-loglevel", "error", "-nostdin"]
+    src, dst, cfg = tmp_path / "src.avi", tmp_path / "o.mp4", RemasterConfig()
+    subprocess.run([*ff, "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=10", "-f", "lavfi", "-i",
+                    "sine=duration=10", "-c:v", "libx264", "-bf", "0", "-c:a", "wmav2", str(src)], check=True)
+    job = job_dir(dst)
+    job.mkdir()
+    part = split.part_path(job, 0, "h264")
+    subprocess.run([*ff, "-i", str(src), "-an", "-c:v", "libx264", "-bf", "0", "-f", "h264", str(part)], check=True)
+    (job / "part000.json").write_text(json.dumps({
+        "output_bytes": part.stat().st_size, "frames": 250, "width": 320, "height": 240, "frames_touched": 0,
+        "n_tracks": 0, "n_clips": 0, "source_bitrate": 0, "tracks": []}))
+    (job / "job.json").write_text(json.dumps({
+        "identity": _identity(src, cfg, None, tmp_path), "readable": str(src), "parts": [[0, 250]], "repaired": False}))
+    with pytest.raises(RuntimeError, match="mux failed.*wmav2.*parts are kept"):
+        split.remaster_split(src, dst, tmp_path, config=cfg, gpus=[None])
+    assert part.exists() and not list(tmp_path.glob("o.mp4.part"))
+
+
 @pytest.mark.parametrize("resume, kept", [("v2", True), ("v1", False)])
 def test_a_job_resumed_with_another_detector_starts_over(tmp_path, monkeypatch, resume, kept):
     import json

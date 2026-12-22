@@ -15,7 +15,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from kukkiri.errors import FFmpegError
+from kukkiri.errors import FFmpegError, NoVideoTrack
 from kukkiri.constants import DEFAULT_CRF, FRAME_EXT
 from kukkiri.tools import tool
 
@@ -102,6 +102,8 @@ def probe(video: Path) -> dict:
     if proc.returncode != 0:
         raise FFmpegError(f"ffprobe could not read {Path(video).name}: {proc.stderr.strip()[-300:]}")
     j = json.loads(proc.stdout, strict=False)
+    if not j.get("streams"):
+        raise NoVideoTrack(f"{Path(video).name} has no video track")
     s, f = j["streams"][0], j.get("format", {})
     num, den = s["r_frame_rate"].split("/")
     return {

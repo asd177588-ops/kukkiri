@@ -133,15 +133,19 @@ class GrowingMp4:
         self._thread.start()
 
     def _run(self, src: Path, out_path: Path, fps: float, duration_s: float, codec: str) -> None:
+        files: list = []
         try:
             import av
 
             r = Fraction(fps).limit_denominator(1001)
             tb = 1 / r
             vin = av.open(self._read, format=codec, options={"framerate": f"{r.numerator}/{r.denominator}"})
+            files.append(vin)
             out = av.open(str(out_path), "w", format="mp4",
                           options={"movflags": "delay_moov+default_base_moof+frag_keyframe", "frag_duration": str(FRAGMENT_S * 1000000)})
+            files.append(out)
             ain = av.open(str(src))
+            files.append(ain)
 
             def streams(o) -> tuple:
                 vs = o.add_stream_from_template(vin.streams.video[0])
@@ -242,6 +246,11 @@ class GrowingMp4:
             ain.close()
         except BaseException as e:
             self.error = e
+            for f in files:
+                try:
+                    f.close()
+                except Exception:
+                    pass
         finally:
             self._read.close()
 
@@ -252,6 +261,18 @@ class GrowingMp4:
         except OSError:
             pass
         self._thread.join()
+
+
+def _has_video(path: Path) -> bool | None:
+    from kukkiri.errors import NoVideoTrack
+    from kukkiri.video_io import probe
+
+    try:
+        return bool(probe(path))
+    except NoVideoTrack:
+        return False
+    except Exception:
+        return None
 
 
 class LiveMuxer:
@@ -377,13 +398,17 @@ class LiveMuxer:
         if r is None or (r.returncode != 0 and subtitles[1]):
             logger.warning(f"could not keep the subtitles; the video is written without them: {why}")
             r = mux(([], []))
-        if r.returncode != 0:
+        failed = f"ffmpeg mux failed ({r.returncode})" if r.returncode != 0 else None
+        if failed is None and _has_video(self.dst) is False and _has_video(self.video_only):
+            failed = f"{self.dst.name} has no video track"
+            _unlink(self.dst)
+        if failed:
             kept = self.dst.with_name(self.dst.stem + ".unfinished.mp4")
             try:
                 self.video_only.replace(kept)
             except OSError:
                 kept = self.video_only
-            raise RuntimeError(f"ffmpeg mux failed ({r.returncode}); the restored video is kept as {kept}: "
+            raise RuntimeError(f"{failed}; the restored video is kept as {kept}: "
                                f"{r.stderr.decode(errors='replace')[-2000:]}")
         if os.environ.get("KUKKIRI_KEEP_PART") != "1":
             _unlink(self.video_only)
